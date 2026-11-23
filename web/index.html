@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>音效星云</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <canvas id="map"></canvas>
+  <div class="vignette"></div>
+
+  <aside class="panel">
+    <header class="head">
+      <p class="eyebrow">Media Explorer</p>
+      <h1>音效星云</h1>
+      <p id="summary" class="summary">正在读取星图…</p>
+    </header>
+
+    <label class="search">
+      <input id="q" type="search" placeholder="中文或英文，例如 脚步、金属摩擦" autocomplete="off">
+    </label>
+    <p id="search-meta" class="meta"></p>
+    <p id="semantic-line" class="meta"></p>
+
+    <div class="mode" role="group" aria-label="排列方式">
+      <button type="button" id="mode-folder" class="mode-btn on">文件夹</button>
+      <button type="button" id="mode-sonic" class="mode-btn">听感</button>
+    </div>
+    <p id="sonic-note" class="meta"></p>
+
+    <div class="dur">
+      <span>时长（秒）</span>
+      <input id="min-sec" type="number" min="0" step="0.1" placeholder="最短">
+      <span class="dash">–</span>
+      <input id="max-sec" type="number" min="0" step="0.1" placeholder="最长">
+    </div>
+
+    <div class="lib-head">
+      <span>素材库</span>
+      <span class="lib-actions">
+        <button type="button" id="all-on" class="text">全选</button>
+        <button type="button" id="all-off" class="text">全不选</button>
+      </span>
+    </div>
+    <div id="libs" class="libs"></div>
+
+    <section id="detail" class="detail">
+      <p class="detail-kicker" id="detail-kicker">未选中</p>
+      <h2 id="detail-name">点一颗星，或点一个星团</h2>
+      <p id="detail-meta" class="detail-meta"></p>
+      <p id="detail-path" class="detail-path"></p>
+    </section>
+
+    <div class="actions">
+      <button type="button" id="insert" disabled>插入当前轨道</button>
+      <button type="button" id="insert-new" disabled>插入新轨道</button>
+      <button type="button" id="reveal" disabled>在资源管理器中显示</button>
+      <button type="button" id="fit">回到全图</button>
+    </div>
+    <p id="status" class="status"></p>
+    <p class="hint">滚轮缩放，拖拽平移。单击选中，双击星团进入。双击星星或按空格试听，底部波形可拖动定位。</p>
+    <details class="setup">
+      <summary>路径、依赖与重建</summary>
+      <label>REAPER 目录<input id="cfg-reaper" spellcheck="false"></label>
+      <label>素材索引<input id="cfg-db" spellcheck="false"></label>
+      <label>Python<input id="cfg-python" spellcheck="false"></label>
+      <label>端口<input id="cfg-port" inputmode="numeric"></label>
+      <label>语义模型<input id="cfg-model" spellcheck="false"></label>
+      <label>模型下载地址<input id="cfg-hf" spellcheck="false"></label>
+      <button type="button" id="cfg-save">保存配置</button>
+      <ul id="deps" class="deps"></ul>
+      <div class="rebuilds">
+        <button type="button" id="rebuild-index">重建素材索引</button>
+        <button type="button" id="rebuild">重建星图</button>
+        <button type="button" id="rebuild-semantic">重建语义索引</button>
+      </div>
+    </details>
+  </aside>
+
+  <footer id="transport" class="transport">
+    <button type="button" id="play" class="icon" aria-label="试听" disabled>
+      <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/></svg>
+      <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.2v14H7V5zm6.8 0H17v14h-3.2V5z" fill="currentColor"/></svg>
+    </button>
+    <button type="button" id="stop" class="icon" aria-label="停止" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>
+    </button>
+    <button type="button" id="loop" class="icon" aria-label="循环" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h9.2l-1.8-1.8 1.4-1.4L20.2 8l-4.4 4.2-1.4-1.4L16.2 9H7a3 3 0 0 0-3 3v1H2v-1a5 5 0 0 1 5-5zm10 10H7.8l1.8 1.8-1.4 1.4L3.8 16l4.4-4.2 1.4 1.4L8 15h9a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5z" fill="currentColor"/></svg>
+    </button>
+    <div class="wave-box">
+      <canvas id="wave"></canvas>
+    </div>
+    <div class="transport-readout">
+      <strong id="wave-name">未选择素材</strong>
+      <span id="wave-time">0:00.000 / 0:00.000</span>
+    </div>
+  </footer>
+
+  <div id="tip" class="tip hidden"></div>
+
+  <div id="overlay" class="overlay">
+    <div class="overlay-card">
+      <p class="eyebrow">Media Explorer</p>
+      <h1>音效星云</h1>
+      <p id="overlay-msg">正在连接…</p>
+      <div class="bar"><div id="overlay-bar"></div></div>
+    </div>
+  </div>
+
+  <audio id="player" preload="none"></audio>
+  <script src="/app.js"></script>
+</body>
+</html>

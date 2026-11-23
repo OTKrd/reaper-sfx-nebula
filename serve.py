@@ -1,0 +1,918 @@
+"""音效星云本地服务。
+
+启动：
+    python serve.py
+浏览器打开 http://127.0.0.1:8765/
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import traceback
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import appconfig
+import deps
+import layout_build
+import semantic
+import sonic
+
+HOST = "127.0.0.1"
+PORT = 8765
+WEB = Path(__file__).resolve().parent / "web"
+SFX_DB = layout_build.SFX_DB
+NEBULA_DB = layout_build.NEBULA_DB
+
+AUDIO_TYPES = {
+    ".wav": "audio/wav",
+    ".wave": "audio/wav",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".wma": "audio/x-ms-wma",
+}
+
+status_lock = threading.Lock()
+status = {
+    "ready": False,
+    "phase": "init",
+    "message": "正在启动",
+    "progress": 0.0,
+    "error": None,
+}
+overview_cache: dict | None = None
+overview_lock = threading.Lock()
+build_lock = threading.Lock()
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def set_status(**kwargs) -> None:
+    with status_lock:
+        status.update(kwargs)
+
+
+def snapshot_status() -> dict:
+    with status_lock:
+        current = dict(status)
+    current["semantic"] = semantic.status()
+    current["deps"] = deps.check()
+    current["config"] = appconfig.get().to_dict()
+    return current
+
+
+def connect_nebula() -> sqlite3.Connection:
+    con = sqlite3.connect(NEBULA_DB)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def connect_sfx() -> sqlite3.Connection:
+    con = sqlite3.connect(str(SFX_DB))
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only = ON")
+    return con
+
+
+def build_query(text: str) -> str | None:
+    cleaned = []
+    for raw in text.split():
+        buf = []
+        for ch in raw:
+            if ch.isalnum() or ch in "_-":
+                buf.append(ch)
+            else:
+                buf.append(" ")
+        for sub in "".join(buf).split():
+            if not sub:
+                continue
+            is_cjk = any(ord(ch) > 127 for ch in sub)
+            if len(sub) >= 2 or (is_cjk and len(sub) >= 1):
+                cleaned.append('"%s"*' % sub.lower().replace('"', ""))
+    if not cleaned:
+        return None
+    return " AND ".join(cleaned)
+
+
+def load_overview() -> dict:
+    global overview_cache
+    with overview_lock:
+        if overview_cache is not None:
+            return overview_cache
+        con = connect_nebula()
+        try:
+            libs = []
+            for row in con.execute(
+                "SELECT name, label, hue, x, y, r, n, depth FROM library ORDER BY n DESC"
+            ):
+                libs.append({
+                    "name": row["name"],
+                    "label": row["label"],
+                    "hue": row["hue"],
+                    "x": round(row["x"], 2),
+                    "y": round(row["y"], 2),
+                    "r": round(row["r"], 2),
+                    "n": row["n"],
+                    "depth": row["depth"],
+                })
+            clusters = []
+            min_x = min_y = float("inf")
+            max_x = max_y = float("-inf")
+            for row in con.execute(
+                "SELECT id, db_name, name, label, x, y, r, n, hue, min_d, max_d FROM cluster"
+            ):
+                item = {
+                    "id": row["id"],
+                    "db": row["db_name"],
+                    "name": row["name"],
+                    "label": row["label"],
+                    "x": round(row["x"], 2),
+                    "y": round(row["y"], 2),
+                    "r": round(row["r"], 2),
+                    "n": row["n"],
+                    "hue": row["hue"],
+                    "min_d": round(row["min_d"] or 0, 3),
+                    "max_d": round(row["max_d"] or 0, 3),
+                }
+                clusters.append(item)
+                min_x = min(min_x, item["x"] - item["r"])
+                max_x = max(max_x, item["x"] + item["r"])
+                min_y = min(min_y, item["y"] - item["r"])
+                max_y = max(max_y, item["y"] + item["r"])
+            files = con.execute("SELECT value FROM meta WHERE key='files'").fetchone()
+            overview_cache = {
+                "files": int(files[0]) if files else 0,
+                "libraries": libs,
+                "clusters": clusters,
+                "bounds": {
+                    "minX": min_x, "minY": min_y, "maxX": max_x, "maxY": max_y,
+                },
+            }
+            return overview_cache
+        finally:
+            con.close()
+
+
+def clear_overview() -> None:
+    global overview_cache
+    with overview_lock:
+        overview_cache = None
+
+
+def run_build(force: bool) -> None:
+    if not build_lock.acquire(blocking=False):
+        return
+    try:
+        set_status(ready=False, phase="build", message="正在排布星云…", progress=0.02, error=None)
+        clear_overview()
+
+        def progress(phase: str, message: str, frac: float) -> None:
+            set_status(phase=phase, message=message, progress=frac)
+
+        layout_build.ensure_layout(progress, force=force)
+        data = load_overview()
+        set_status(
+            ready=True,
+            phase="done",
+            message="星图已就绪",
+            progress=1,
+            error=None,
+            files=data["files"],
+            clusters=len(data["clusters"]),
+            libraries=len(data["libraries"]),
+        )
+    except Exception as exc:  # noqa: BLE001 - surface build failures in the UI
+        log(traceback.format_exc())
+        set_status(ready=False, phase="error", message="排布失败", error=str(exc), progress=0)
+    finally:
+        build_lock.release()
+
+
+def start_build(force: bool = False) -> None:
+    set_status(ready=False, phase="build", message="正在排布星云…", progress=0.01, error=None)
+    threading.Thread(target=run_build, args=(force,), daemon=True).start()
+
+
+index_lock = threading.Lock()
+
+
+def _index_script_dir() -> Path:
+    cfg = appconfig.get()
+    beside_db = cfg.sfx_db.parent / "build_index.py"
+    if beside_db.is_file():
+        return cfg.sfx_db.parent
+    sibling = appconfig.ROOT.parent / "sfx_index" / "build_index.py"
+    if sibling.is_file():
+        return sibling.parent
+    raise FileNotFoundError("找不到 build_index.py。它应和素材索引放在同一目录，或位于项目旁的 sfx_index。")
+
+
+def start_index_rebuild() -> bool:
+    if not index_lock.acquire(blocking=False):
+        return False
+
+    def run() -> None:
+        try:
+            set_status(ready=False, phase="index", message="正在扫描 Media Explorer…", progress=0.02, error=None)
+            cfg = appconfig.get()
+            script_dir = str(_index_script_dir())
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import build_index
+            build_index.build(
+                cfg.reaper_root,
+                cfg.sfx_db,
+                progress=lambda message: set_status(phase="index", message=message),
+            )
+            clear_overview()
+
+            def progress(phase: str, message: str, frac: float) -> None:
+                set_status(phase=phase, message=message, progress=frac)
+
+            layout_build.ensure_layout(progress, force=True)
+            data = load_overview()
+            set_status(
+                ready=True,
+                phase="done",
+                message="素材索引和星图已重建",
+                progress=1,
+                error=None,
+                files=data["files"],
+                clusters=len(data["clusters"]),
+                libraries=len(data["libraries"]),
+            )
+            semantic.ensure_async(force=True)
+        except Exception as exc:  # noqa: BLE001
+            log(traceback.format_exc())
+            set_status(ready=False, phase="error", message="重建素材索引失败", error=str(exc))
+        finally:
+            index_lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def lookup_file(file_id: int) -> sqlite3.Row | None:
+    con = connect_sfx()
+    try:
+        return con.execute(
+            "SELECT id, path, duration, samplerate, channels, db_name, album, comment "
+            "FROM sfx WHERE id = ?",
+            (file_id,),
+        ).fetchone()
+    finally:
+        con.close()
+
+
+def probe_wav(path: str) -> dict | None:
+    """索引里缺时长时，从 WAV 头补上。只在打开单条详情时用。"""
+    try:
+        with open(path, "rb") as handle:
+            if handle.read(4) != b"RIFF":
+                return None
+            handle.read(4)
+            if handle.read(4) != b"WAVE":
+                return None
+            sample_rate = channels = byte_rate = None
+            data_size = None
+            while True:
+                header = handle.read(8)
+                if len(header) < 8:
+                    break
+                chunk = header[:4]
+                size = int.from_bytes(header[4:8], "little")
+                if chunk == b"fmt " and size >= 16:
+                    fmt = handle.read(min(size, 64))
+                    if size > len(fmt):
+                        handle.seek(size - len(fmt), 1)
+                    channels = int.from_bytes(fmt[2:4], "little")
+                    sample_rate = int.from_bytes(fmt[4:8], "little")
+                    byte_rate = int.from_bytes(fmt[8:12], "little")
+                    if size % 2:
+                        handle.seek(1, 1)
+                elif chunk == b"data":
+                    data_size = size
+                    break
+                else:
+                    handle.seek(size + (size & 1), 1)
+            if not sample_rate or not byte_rate or data_size is None:
+                return None
+            return {
+                "duration": data_size / byte_rate,
+                "samplerate": sample_rate,
+                "channels": channels or 0,
+            }
+    except OSError:
+        return None
+
+
+def file_payload(row: sqlite3.Row, cluster_id: int | None = None) -> dict:
+    path = row["path"] or ""
+    exists = bool(path) and os.path.isfile(path)
+    duration = float(row["duration"] or 0)
+    sample_rate = int(row["samplerate"] or 0)
+    channels = int(row["channels"] or 0)
+    if exists and (duration <= 0 or sample_rate <= 0) and path.lower().endswith(".wav"):
+        probed = probe_wav(path)
+        if probed:
+            duration = duration or probed["duration"]
+            sample_rate = sample_rate or probed["samplerate"]
+            channels = channels or probed["channels"]
+    return {
+        "id": row["id"],
+        "path": path,
+        "name": Path(path).name,
+        "folder": str(Path(path).parent),
+        "duration": round(duration, 3),
+        "samplerate": sample_rate,
+        "channels": channels,
+        "db": row["db_name"] or "",
+        "album": row["album"] or "",
+        "comment": row["comment"] or "",
+        "exists": exists,
+        "cluster_id": cluster_id,
+    }
+
+
+def cluster_of(file_id: int) -> int | None:
+    if not NEBULA_DB.exists():
+        return None
+    con = connect_nebula()
+    try:
+        row = con.execute(
+            "SELECT cluster_id FROM cluster_file WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+        return int(row["cluster_id"]) if row else None
+    finally:
+        con.close()
+
+
+def _filter_ids(ids: list[int], dbs: list[str], min_sec: float | None, max_sec: float | None) -> list[int]:
+    if not ids or (not dbs and min_sec is None and max_sec is None):
+        return ids
+    allowed = set()
+    con = connect_sfx()
+    try:
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            marks = ",".join("?" * len(chunk))
+            sql = f"SELECT id, db_name, duration FROM sfx WHERE id IN ({marks})"
+            for file_id, db_name, duration in con.execute(sql, chunk):
+                if dbs and db_name not in dbs:
+                    continue
+                length = duration or 0
+                if min_sec is not None and length < min_sec:
+                    continue
+                if max_sec is not None and length > max_sec:
+                    continue
+                allowed.add(int(file_id))
+    finally:
+        con.close()
+    return [file_id for file_id in ids if file_id in allowed]
+
+
+def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: float | None) -> dict:
+    query = build_query(text)
+    fts_ids: list[int] = []
+    fts_total = 0
+    fts_error = None
+    if query:
+        where = "WHERE sfx_fts MATCH ?"
+        params: list = [query]
+        if dbs:
+            where += " AND s.db_name IN (%s)" % ",".join("?" * len(dbs))
+            params.extend(dbs)
+        if min_sec is not None:
+            where += " AND s.duration >= ?"
+            params.append(min_sec)
+        if max_sec is not None:
+            where += " AND s.duration <= ?"
+            params.append(max_sec)
+        base = "FROM sfx_fts JOIN sfx s ON s.id = sfx_fts.rowid " + where
+        con = connect_sfx()
+        try:
+            fts_total = int(con.execute("SELECT count(*) " + base, params).fetchone()[0])
+            rows = con.execute(
+                "SELECT s.id, bm25(sfx_fts) AS rank " + base + " ORDER BY rank LIMIT 12000",
+                params,
+            ).fetchall()
+            fts_ids = [int(row["id"]) for row in rows]
+        except sqlite3.OperationalError as exc:
+            fts_error = str(exc)
+        finally:
+            con.close()
+
+    sem_state = semantic.status()
+    sem_hits: list[tuple[int, float]] = []
+    if sem_state.get("ready"):
+        sem_hits = semantic.search(text)
+        if dbs or min_sec is not None or max_sec is not None:
+            allowed = set(_filter_ids([file_id for file_id, _score in sem_hits], dbs, min_sec, max_sec))
+            sem_hits = [item for item in sem_hits if item[0] in allowed]
+    ids = semantic.merge(text, fts_ids, sem_hits) if (fts_ids or sem_hits) else []
+    if not ids:
+        if not query and not semantic.has_cjk(text) and len(text.strip()) < 2:
+            message = "请再多输入一点"
+        elif not sem_state.get("ready"):
+            message = sem_state.get("message") or "语义索引还在建立，中文检索稍后可用"
+        elif fts_error:
+            message = f"搜索失败：{fts_error}"
+        else:
+            message = "没有匹配"
+        return {
+            "total": 0,
+            "returned": 0,
+            "ids": [],
+            "clusters": [],
+            "error": message,
+            "semantic_message": message if not sem_state.get("ready") else "",
+        }
+
+    places: dict[int, int] = {}
+    if NEBULA_DB.exists():
+        neb = connect_nebula()
+        try:
+            for offset in range(0, len(ids), 600):
+                chunk = ids[offset:offset + 600]
+                marks = ",".join("?" * len(chunk))
+                for row in neb.execute(
+                    f"SELECT file_id, cluster_id FROM cluster_file WHERE file_id IN ({marks})",
+                    chunk,
+                ):
+                    places[int(row["file_id"])] = int(row["cluster_id"])
+        finally:
+            neb.close()
+
+    hits: dict[int, int] = {}
+    kept = []
+    for file_id in ids:
+        cluster_id = places.get(file_id)
+        if cluster_id is None:
+            continue
+        hits[cluster_id] = hits.get(cluster_id, 0) + 1
+        if len(kept) < 8000:
+            kept.append(file_id)
+    fts_set = set(fts_ids)
+    semantic_only = sum(1 for file_id, _score in sem_hits if file_id not in fts_set)
+    semantic_message = ""
+    if not sem_state.get("ready"):
+        semantic_message = sem_state.get("message") or "语义索引还在建立"
+    elif sem_hits:
+        semantic_message = f"语义 {len(sem_hits)} 条"
+    return {
+        "total": int(fts_total) + semantic_only,
+        "returned": len(kept),
+        "ids": kept,
+        "clusters": [{"id": cid, "hits": n} for cid, n in hits.items()],
+        "semantic_message": semantic_message,
+    }
+
+
+def insert_into_reaper(path: str, new_track: bool, fallback_length: float) -> dict:
+    import reapy
+    from reapy import reascript_api as RPR
+
+    if not reapy.dist_api_is_enabled():
+        reapy.reconnect()
+    project = reapy.Project()
+    stem = Path(path).stem[:64]
+    with reapy.inside_reaper():
+        project.begin_undo_block()
+        try:
+            selected = project.selected_tracks
+            if new_track or not selected:
+                track = project.add_track(index=project.n_tracks, name=stem)
+            else:
+                track = selected[0]
+            pos = float(project.cursor_position)
+            src = RPR.PCM_Source_CreateFromFile(path)
+            if isinstance(src, (list, tuple)):
+                src = src[0]
+            if not src:
+                raise RuntimeError("REAPER 无法打开这个文件")
+            length, _, _ = RPR.GetMediaSourceLength(src, False)
+            length = float(length or 0)
+            if length <= 0:
+                length = float(fallback_length or 0) or 1.0
+            item = track.add_item(start=pos, length=length)
+            take = item.add_take()
+            RPR.SetMediaItemTake_Source(take.id, src)
+            RPR.UpdateItemInProject(item.id)
+            RPR.SelectAllMediaItems(project.id, False)
+            RPR.SetMediaItemSelected(item.id, True)
+            RPR.SetEditCurPos(pos + length, True, False)
+            RPR.UpdateArrange()
+            track_name = track.name or stem
+        finally:
+            project.end_undo_block("音效星云插入")
+    return {"track": track_name, "position": pos, "length": length}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except ConnectionError:
+            return
+
+    def log_message(self, fmt: str, *args) -> None:
+        if args and str(args[0]).startswith("GET /api/audio"):
+            return
+        if args and str(args[0]).startswith("GET /api/cluster"):
+            return
+        super().log_message(fmt, *args)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query)
+        try:
+            if path == "/api/health":
+                self.send_json({"ok": True, "app": "sfx-nebula"})
+            elif path == "/api/config":
+                self.send_json(appconfig.get().to_dict())
+            elif path == "/api/status":
+                self.send_json(snapshot_status())
+            elif path == "/api/overview":
+                if not snapshot_status().get("ready"):
+                    self.send_json({"ready": False, **snapshot_status()}, 503)
+                else:
+                    self.send_json(load_overview())
+            elif path.startswith("/api/cluster/"):
+                self.handle_cluster(path)
+            elif path.startswith("/api/file/"):
+                self.handle_file(path)
+            elif path == "/api/search":
+                self.handle_search(qs)
+            elif path == "/api/sonic":
+                self.send_json(self._sonic_snapshot(qs))
+            elif path.startswith("/api/audio/"):
+                self.handle_audio(path)
+            elif path in ("/", "/index.html"):
+                self.send_file(WEB / "index.html", "text/html; charset=utf-8")
+            elif path == "/app.js":
+                self.send_file(WEB / "app.js", "text/javascript; charset=utf-8")
+            elif path == "/style.css":
+                self.send_file(WEB / "style.css", "text/css; charset=utf-8")
+            else:
+                self.send_json({"error": "没有这个地址"}, 404)
+        except Exception as exc:  # noqa: BLE001
+            log(traceback.format_exc())
+            self.send_json({"error": str(exc)}, 500)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            self.send_json({"error": "请求不是 JSON"}, 400)
+            return
+        try:
+            if path == "/api/insert":
+                self.handle_insert(body)
+            elif path == "/api/reveal":
+                self.handle_reveal(body)
+            elif path == "/api/rebuild":
+                self.handle_rebuild(body)
+            elif path == "/api/config":
+                self.handle_config(body)
+            elif path == "/api/sonic":
+                self.handle_sonic(body)
+            else:
+                self.send_json({"error": "没有这个地址"}, 404)
+        except Exception as exc:  # noqa: BLE001
+            log(traceback.format_exc())
+            self.send_json({"error": str(exc)}, 500)
+
+    def _sonic_snapshot(self, qs: dict) -> dict:
+        return sonic.snapshot()
+
+    def handle_rebuild(self, body: dict) -> None:
+        target = body.get("target") or "nebula"
+        if target == "nebula":
+            start_build(force=True)
+            self.send_json({"ok": True})
+        elif target == "semantic":
+            semantic_ready = any(item["name"] == "语义检索" and item["ok"] for item in deps.check()["items"])
+            if not semantic_ready:
+                self.send_json({"ok": False, "error": "还没装语义检索依赖。见页面底部的安装命令。"}, 400)
+                return
+            semantic.ensure_async(force=True)
+            self.send_json({"ok": True})
+        elif target == "index":
+            if not start_index_rebuild():
+                self.send_json({"ok": False, "error": "素材索引正在重建"}, 409)
+                return
+            self.send_json({"ok": True})
+        else:
+            self.send_json({"ok": False, "error": "未知的重建目标"}, 400)
+
+    def handle_config(self, body: dict) -> None:
+        try:
+            settings = appconfig.save(body if isinstance(body, dict) else {})
+        except (TypeError, ValueError) as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+            return
+        restart = getattr(settings, "restart", [])
+        message = "配置已保存。"
+        if restart:
+            message += "端口、地址或 Python 要下次启动才生效。"
+        message += "改了 REAPER 目录或索引路径后，请重建素材索引。"
+        self.send_json({"ok": True, "config": settings.to_dict(), "restart": restart, "message": message})
+
+    def handle_sonic(self, body: dict) -> None:
+        raw_ids = body.get("ids")
+        ids = raw_ids if isinstance(raw_ids, list) else None
+        cluster_id = body.get("cluster_id")
+        try:
+            cluster_id = int(cluster_id) if cluster_id is not None else None
+        except (TypeError, ValueError):
+            self.send_json({"ok": False, "error": "星团编号不对"}, 400)
+            return
+        min_sec = _optional_float(body.get("min_sec"))
+        max_sec = _optional_float(body.get("max_sec"))
+        result = sonic.start(ids, cluster_id, min_sec, max_sec, bool(body.get("limited")))
+        self.send_json(result, 200 if result.get("ok") else 400)
+
+    def handle_cluster(self, path: str) -> None:
+        try:
+            cluster_id = int(path.rsplit("/", 1)[-1])
+        except ValueError:
+            self.send_json({"error": "星团编号不对"}, 400)
+            return
+        con = connect_nebula()
+        try:
+            rows = con.execute(
+                "SELECT file_id, ord, name, duration FROM cluster_file "
+                "WHERE cluster_id = ? ORDER BY ord",
+                (cluster_id,),
+            ).fetchall()
+        finally:
+            con.close()
+        if not rows:
+            self.send_json({"error": "没有这个星团"}, 404)
+            return
+        self.send_json({
+            "id": cluster_id,
+            "files": [
+                {
+                    "id": row["file_id"],
+                    "ord": row["ord"],
+                    "name": row["name"],
+                    "duration": round(row["duration"] or 0, 3),
+                }
+                for row in rows
+            ],
+        })
+
+    def handle_file(self, path: str) -> None:
+        try:
+            file_id = int(path.rsplit("/", 1)[-1])
+        except ValueError:
+            self.send_json({"error": "文件编号不对"}, 400)
+            return
+        row = lookup_file(file_id)
+        if row is None:
+            self.send_json({"error": "索引里没有这个文件"}, 404)
+            return
+        self.send_json(file_payload(row, cluster_of(file_id)))
+
+    def handle_search(self, qs: dict) -> None:
+        text = (qs.get("q") or [""])[0]
+        dbs = qs.get("db") or []
+        min_sec = _float_arg(qs, "min_sec")
+        max_sec = _float_arg(qs, "max_sec")
+        try:
+            self.send_json(search_files(text, dbs, min_sec, max_sec))
+        except sqlite3.OperationalError as exc:
+            self.send_json({"error": f"搜索失败：{exc}", "total": 0, "ids": [], "clusters": []}, 400)
+
+    def handle_audio(self, path: str) -> None:
+        try:
+            file_id = int(path.rsplit("/", 1)[-1])
+        except ValueError:
+            self.send_error(404)
+            return
+        row = lookup_file(file_id)
+        if row is None or not row["path"] or not os.path.isfile(row["path"]):
+            self.send_error(404)
+            return
+        audio_path = row["path"]
+        ctype = AUDIO_TYPES.get(Path(audio_path).suffix.lower(), "application/octet-stream")
+        self.stream_file(audio_path, ctype)
+
+    def handle_insert(self, body: dict) -> None:
+        try:
+            file_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            self.send_json({"error": "没有选中文件"}, 400)
+            return
+        row = lookup_file(file_id)
+        if row is None or not row["path"]:
+            self.send_json({"error": "索引里没有这个文件"}, 404)
+            return
+        if not os.path.isfile(row["path"]):
+            self.send_json({"error": "文件不在磁盘上，可能是失效路径"}, 404)
+            return
+        new_track = body.get("mode") == "new_track"
+        try:
+            placed = insert_into_reaper(row["path"], new_track, float(row["duration"] or 0))
+        except Exception as exc:  # noqa: BLE001
+            self.send_json({"error": f"没能插入 REAPER：{exc}"}, 503)
+            return
+        self.send_json({"ok": True, **placed, "name": Path(row["path"]).name})
+
+    def handle_reveal(self, body: dict) -> None:
+        try:
+            file_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            self.send_json({"error": "没有选中文件"}, 400)
+            return
+        row = lookup_file(file_id)
+        if row is None or not row["path"]:
+            self.send_json({"error": "索引里没有这个文件"}, 404)
+            return
+        path = os.path.normpath(row["path"])
+        if not os.path.exists(path):
+            self.send_json({"error": "文件不在磁盘上"}, 404)
+            return
+        subprocess.Popen(["explorer", "/select,", path])
+        self.send_json({"ok": True})
+
+    def send_json(self, payload: dict, code: int = 200) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, path: Path, content_type: str) -> None:
+        if not path.is_file():
+            self.send_json({"error": "页面文件缺失"}, 404)
+            return
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def stream_file(self, path: str, content_type: str) -> None:
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        code = 200
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header.split("=", 1)[1].split(",")[0].strip()
+            left, _, right = spec.partition("-")
+            try:
+                if left == "":
+                    # 后缀范围：最后 N 个字节
+                    take = int(right)
+                    start = max(0, size - take)
+                    end = size - 1
+                else:
+                    start = int(left)
+                    end = int(right) if right else size - 1
+            except ValueError:
+                self.send_error(416)
+                return
+            if start >= size or start < 0 or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    break
+                remaining -= len(chunk)
+
+
+def _optional_float(raw) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _float_arg(qs: dict, key: str) -> float | None:
+    raw = (qs.get(key) or [""])[0].strip()
+    if raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def port_is_ours(host: str, port: int) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=1.5) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        return "sfx-nebula" in body
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def main() -> None:
+    cfg = appconfig.load()
+    missing = deps.check(cfg)
+    for item in missing["items"]:
+        if item["ok"]:
+            continue
+        level = "缺少" if item["required"] else "可选"
+        log(f"[{level}] {item['name']}：{item['hint']}")
+    no_browser = "--no-browser" in sys.argv
+    port = cfg.port
+    host = cfg.host
+    if "--port" in sys.argv:
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+    if port_is_ours(host, port):
+        url = f"http://{host}:{port}/"
+        log(f"音效星云已经在运行：{url}")
+        if not no_browser:
+            webbrowser.open(url)
+        return
+
+    class Server(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    try:
+        httpd = Server((host, port), Handler)
+    except OSError as exc:
+        log(f"端口 {port} 无法监听：{exc}")
+        sys.exit(1)
+
+    if layout_build.cache_valid():
+        data = load_overview()
+        set_status(
+            ready=True,
+            phase="done",
+            message="星图已就绪",
+            progress=1,
+            error=None,
+            files=data["files"],
+            clusters=len(data["clusters"]),
+            libraries=len(data["libraries"]),
+        )
+    else:
+        start_build(force=False)
+    semantic.ensure_async()
+    url = f"http://{host}:{port}/"
+    log(f"音效星云：{url}")
+    if not no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log("已停止")
+        httpd.shutdown()
+
+
+if __name__ == "__main__":
+    main()
