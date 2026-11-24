@@ -180,6 +180,18 @@ h1 {
   overflow: auto;
 }
 
+.detail-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 4.4em;
+  overflow: auto;
+}
+
+.detail-desc:empty {
+  display: none;
+}
+
 .actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

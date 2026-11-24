@@ -13,7 +13,8 @@ CONFIG_PATH = ROOT / "config.json"
 
 DEFAULTS = {
     "reaper_root": r"D:\Reaper",
-    "sfx_db": r"D:\工程\Scripts\sfx_index\sfx.db",
+    # 相对路径按项目目录解析，整个文件夹挪走后不用改
+    "sfx_db": r"data\sfx.db",
     "python": r"C:\Users\you\AppData\Local\Programs\Python\Python39\python.exe",
     "host": "127.0.0.1",
     "port": 8765,
@@ -22,10 +23,23 @@ DEFAULTS = {
 }
 
 
+def _relative_to_root(value: str) -> str:
+    """项目目录里的路径存成相对路径，其他位置原样保留。"""
+    path = Path(value)
+    if path.is_absolute():
+        try:
+            return str(path.resolve().relative_to(ROOT))
+        except ValueError:
+            return value
+    return value
+
+
 class Settings:
     def __init__(self, data: dict):
         self.reaper_root = Path(data["reaper_root"])
-        self.sfx_db = Path(data["sfx_db"])
+        self.sfx_db_raw = _relative_to_root(str(data["sfx_db"]))
+        db = Path(self.sfx_db_raw)
+        self.sfx_db = db if db.is_absolute() else ROOT / db
         self.python = str(data.get("python") or "python")
         self.host = str(data.get("host") or "127.0.0.1")
         self.port = int(data.get("port") or 8765)
@@ -43,7 +57,7 @@ class Settings:
     def to_dict(self) -> dict:
         return {
             "reaper_root": str(self.reaper_root),
-            "sfx_db": str(self.sfx_db),
+            "sfx_db": self.sfx_db_raw,
             "python": self.python,
             "host": self.host,
             "port": self.port,
@@ -82,6 +96,7 @@ def save(updates: dict) -> Settings:
                 if key in ("python", "host"):
                     restart.append(key)
                 current[key] = str(updates[key]).strip()
+    current["sfx_db"] = _relative_to_root(current["sfx_db"])
     if "port" in updates and str(updates["port"]).strip():
         port = int(updates["port"])
         if not 1 <= port <= 65535:

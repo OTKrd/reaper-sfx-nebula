@@ -798,7 +798,9 @@ function renderSelection() {
   const kicker = document.getElementById("detail-kicker");
   const name = document.getElementById("detail-name");
   const meta = document.getElementById("detail-meta");
+  const desc = document.getElementById("detail-desc");
   const path = document.getElementById("detail-path");
+  desc.textContent = "";
   const fileButtons = ["insert", "insert-new", "reveal", "similar", "favorite"];
   const selected = state.selected;
   if (!selected) {
@@ -823,6 +825,7 @@ function renderSelection() {
     if (detail && detail.channels) bits.push(`${detail.channels} ch`);
     if (detail && detail.album) bits.push(detail.album);
     meta.textContent = bits.join(" · ");
+    desc.textContent = detail ? detail.description || "" : "";
     path.textContent = detail ? detail.path : selected.cluster.label;
     for (const id of fileButtons) document.getElementById(id).disabled = false;
     renderFavButton();
@@ -1528,8 +1531,31 @@ function configBody() {
   };
 }
 
-async function rebuildTarget(target, confirmText) {
-  if (!window.confirm(confirmText)) return;
+// REAPER 的 ReaWebAPI 窗口不弹 window.confirm（直接当取消），所以改成点两次：
+// 第一次按钮变成提示，4 秒内再点一次才执行。
+const armedRebuild = new Map();
+
+function confirmByDoubleClick(button, confirmText) {
+  if (armedRebuild.has(button)) {
+    const armed = armedRebuild.get(button);
+    clearTimeout(armed.timer);
+    button.textContent = armed.label;
+    armedRebuild.delete(button);
+    return true;
+  }
+  const label = button.textContent;
+  button.textContent = "再点一次确认";
+  setStatus(confirmText);
+  const timer = setTimeout(() => {
+    button.textContent = label;
+    armedRebuild.delete(button);
+  }, 4000);
+  armedRebuild.set(button, { label, timer });
+  return false;
+}
+
+async function rebuildTarget(target, confirmText, button) {
+  if (!confirmByDoubleClick(button, confirmText)) return;
   const res = await fetch("/api/rebuild", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1707,14 +1733,14 @@ document.getElementById("cfg-save").addEventListener("click", async () => {
   const data = await res.json();
   setStatus(data.message || data.error || "配置已保存");
 });
-document.getElementById("rebuild-index").addEventListener("click", () => {
-  rebuildTarget("index", "重新扫描 Media Explorer？完成后会重建星图，并重新计算语义索引。");
+document.getElementById("rebuild-index").addEventListener("click", (event) => {
+  rebuildTarget("index", "重新扫描 Media Explorer，完成后重建星图并重算语义索引。再点一次开始。", event.currentTarget);
 });
-document.getElementById("rebuild").addEventListener("click", () => {
-  rebuildTarget("nebula", "按当前素材索引重新排布星图？");
+document.getElementById("rebuild").addEventListener("click", (event) => {
+  rebuildTarget("nebula", "按当前素材索引重新排布星图。再点一次开始。", event.currentTarget);
 });
-document.getElementById("rebuild-semantic").addEventListener("click", () => {
-  rebuildTarget("semantic", "重新计算语义索引？大约需要半小时。");
+document.getElementById("rebuild-semantic").addEventListener("click", (event) => {
+  rebuildTarget("semantic", "重新计算语义索引，大约需要半小时。再点一次开始。", event.currentTarget);
 });
 document.getElementById("fit").addEventListener("click", () => {
   if (state.searchActive) exitSearch();

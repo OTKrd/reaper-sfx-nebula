@@ -24,6 +24,7 @@ import deps
 import layout_build
 import results_layout
 import library
+import media_index
 import semantic
 
 HOST = "127.0.0.1"
@@ -228,30 +229,15 @@ def start_build(force: bool = False) -> None:
 index_lock = threading.Lock()
 
 
-def _index_script_dir() -> Path:
-    cfg = appconfig.get()
-    beside_db = cfg.sfx_db.parent / "build_index.py"
-    if beside_db.is_file():
-        return cfg.sfx_db.parent
-    sibling = appconfig.ROOT.parent / "sfx_index" / "build_index.py"
-    if sibling.is_file():
-        return sibling.parent
-    raise FileNotFoundError("找不到 build_index.py。它应和素材索引放在同一目录，或位于项目旁的 sfx_index。")
-
-
-def start_index_rebuild() -> bool:
+def start_index_rebuild(reason: str = "正在扫描 Media Explorer…") -> bool:
     if not index_lock.acquire(blocking=False):
         return False
 
     def run() -> None:
         try:
-            set_status(ready=False, phase="index", message="正在扫描 Media Explorer…", progress=0.02, error=None)
+            set_status(ready=False, phase="index", message=reason, progress=0.02, error=None)
             cfg = appconfig.get()
-            script_dir = str(_index_script_dir())
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            import build_index
-            build_index.build(
+            media_index.build(
                 cfg.reaper_root,
                 cfg.sfx_db,
                 progress=lambda message: set_status(phase="index", message=message),
@@ -288,7 +274,7 @@ def lookup_file(file_id: int) -> sqlite3.Row | None:
     con = connect_sfx()
     try:
         return con.execute(
-            "SELECT id, path, duration, samplerate, channels, db_name, album, comment "
+            "SELECT id, path, duration, samplerate, channels, db_name, album, comment, description "
             "FROM sfx WHERE id = ?",
             (file_id,),
         ).fetchone()
@@ -361,6 +347,7 @@ def file_payload(row: sqlite3.Row, cluster_id: int | None = None) -> dict:
         "db": row["db_name"] or "",
         "album": row["album"] or "",
         "comment": row["comment"] or "",
+        "description": row["description"] or "",
         "exists": exists,
         "cluster_id": cluster_id,
         "favorite": bool(path) and library.is_favorite(path),
@@ -1076,7 +1063,11 @@ def main() -> None:
         log(f"端口 {port} 无法监听：{exc}")
         sys.exit(1)
 
-    if layout_build.cache_valid():
+    cfg = appconfig.get()
+    if not cfg.sfx_db.exists() or media_index.is_stale(cfg.reaper_root, cfg.sfx_db):
+        # 第一次用，或在 REAPER 里重新扫描过库：先重建素材索引，它完成后会接着排布星图、算语义索引
+        start_index_rebuild("Media Explorer 数据库有变化，正在更新素材索引…")
+    elif layout_build.cache_valid():
         data = load_overview()
         set_status(
             ready=True,
@@ -1088,9 +1079,10 @@ def main() -> None:
             clusters=len(data["clusters"]),
             libraries=len(data["libraries"]),
         )
+        semantic.ensure_async()
     else:
         start_build(force=False)
-    semantic.ensure_async()
+        semantic.ensure_async()
     url = f"http://{host}:{port}/"
     log(f"音效星云：{url}")
     write_ready_file(url)
