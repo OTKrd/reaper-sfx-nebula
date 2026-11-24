@@ -62,6 +62,23 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def redirect_output_if_windowless() -> None:
+    """用 pythonw 在后台跑时没有控制台，stdout/stderr 是 None，print 和库里的进度条都会出错。
+    这时把输出写进 data\\serve.log（每次启动覆盖）。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_path = Path(__file__).resolve().parent / "data" / "serve.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(log_path, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def set_status(**kwargs) -> None:
     with status_lock:
         status.update(kwargs)
@@ -700,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_config(body)
             elif path == "/api/favorite":
                 self.handle_favorite(body)
+            elif path == "/api/insert_log":
+                self.handle_insert_log(body)
             else:
                 self.send_json({"error": "没有这个地址"}, 404)
         except Exception as exc:  # noqa: BLE001
@@ -844,6 +863,20 @@ class Handler(BaseHTTPRequestHandler):
             log(traceback.format_exc())
         self.send_json({"ok": True, **placed, "name": Path(row["path"]).name})
 
+    def handle_insert_log(self, body: dict) -> None:
+        """REAPER 窗口里由 Lua 直接插入，插完只来这里记一笔「最近插入」。"""
+        try:
+            file_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            self.send_json({"error": "没有选中文件"}, 400)
+            return
+        row = lookup_file(file_id)
+        if row is None or not row["path"]:
+            self.send_json({"error": "索引里没有这个文件"}, 404)
+            return
+        library.log_insert(row["path"], "new_track" if body.get("mode") == "new_track" else "cursor")
+        self.send_json({"ok": True})
+
     def handle_favorite(self, body: dict) -> None:
         try:
             file_id = int(body.get("id"))
@@ -974,6 +1007,32 @@ def port_is_ours(host: str, port: int) -> bool:
         return False
 
 
+def watch_heartbeat(httpd) -> None:
+    """--heartbeat <文件>：REAPER 里的启动脚本窗口开着时每秒刷新这个文件。
+    超过 10 秒没刷新（窗口关了、REAPER 退出或崩溃）就停掉服务，服务跟着窗口开关。"""
+    if "--heartbeat" not in sys.argv:
+        return
+    try:
+        target = Path(sys.argv[sys.argv.index("--heartbeat") + 1])
+    except IndexError:
+        return
+
+    def loop() -> None:
+        import time
+        while True:
+            time.sleep(2)
+            try:
+                age = time.time() - target.stat().st_mtime
+            except OSError:
+                age = float("inf")
+            if age > 10:
+                log("REAPER 里的星云窗口已关闭，服务退出")
+                httpd.shutdown()
+                return
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def write_ready_file(url: str) -> None:
     """--ready-file <路径>：服务能连上后把地址写进去。REAPER 里的启动脚本靠它判断什么时候开窗口。"""
     if "--ready-file" not in sys.argv:
@@ -986,6 +1045,7 @@ def write_ready_file(url: str) -> None:
 
 
 def main() -> None:
+    redirect_output_if_windowless()
     cfg = appconfig.load()
     missing = deps.check(cfg)
     for item in missing["items"]:
@@ -1034,6 +1094,7 @@ def main() -> None:
     url = f"http://{host}:{port}/"
     log(f"音效星云：{url}")
     write_ready_file(url)
+    watch_heartbeat(httpd)
     if not no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

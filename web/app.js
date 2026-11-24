@@ -1123,23 +1123,93 @@ function insertBody(id, mode) {
   return body;
 }
 
+// 在 REAPER 的 ReaWebAPI 窗口里时，插入交给启动脚本（Lua）直接做，不需要 reapy
+const reaperHost = () => {
+  const r = window.reaper;
+  return r && r.host && r.events && r.lifecycle ? r : null;
+};
+const hostWaiting = new Map();
+let hostReady = null;
+let hostSeq = 0;
+
+function hostListen() {
+  const host = reaperHost();
+  if (!hostReady) {
+    hostReady = host.lifecycle.ready.then(() =>
+      host.events.on("message", (payload) => {
+        const text = typeof payload === "string" ? payload : payload && (payload.message ?? payload.text ?? payload.data);
+        let msg;
+        try { msg = typeof text === "string" ? JSON.parse(text) : text; } catch { return; }
+        const done = msg && hostWaiting.get(String(msg.req));
+        if (done) {
+          hostWaiting.delete(String(msg.req));
+          done(msg);
+        }
+      }),
+    );
+  }
+  return hostReady;
+}
+
+async function insertViaHost(file, body) {
+  await hostListen();
+  let path = file.path;
+  let duration = file.duration;
+  if (!path) {
+    const full = await (await fetch(`/api/file/${file.id}`)).json();
+    path = full.path;
+    duration = full.duration;
+  }
+  if (!path) return { ok: false, data: { error: "索引里没有这个文件的路径" } };
+  const req = String(++hostSeq);
+  const num = (v) => (v == null ? "" : String(v));
+  const line = ["insert", req, body.mode, num(body.sel_start), num(body.sel_end), num(duration), path].join("\t");
+  const reply = new Promise((resolve) => {
+    hostWaiting.set(req, resolve);
+    setTimeout(() => {
+      if (hostWaiting.delete(req)) resolve({ ok: false, error: "REAPER 没有回应。请重新运行「音效星云」动作，再插入" });
+    }, 8000);
+  });
+  await reaperHost().host.send(line);
+  const msg = await reply;
+  if (!msg.ok) return { ok: false, data: { error: `没能插入 REAPER：${msg.error || "未知错误"}` } };
+  fetch("/api/insert_log", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: file.id, mode: body.mode }),
+  }).then(() => loadSaved()).catch(() => {});
+  return { ok: true, data: msg };
+}
+
+async function insertViaServer(body) {
+  const res = await fetch("/api/insert", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (res.ok) loadSaved();
+  return { ok: res.ok, data };
+}
+
 async function insert(mode) {
   if (!state.selected || !state.selected.file) return;
   const file = state.selected.file;
   setStatus("正在插入 REAPER…");
-  const res = await fetch("/api/insert", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(insertBody(file.id, mode)),
-  });
-  const data = await res.json();
-  if (!res.ok) {
+  const body = insertBody(file.id, mode);
+  let result;
+  try {
+    result = reaperHost() ? await insertViaHost(file, body) : await insertViaServer(body);
+  } catch (err) {
+    result = { ok: false, data: { error: `插入失败：${err && err.message ? err.message : err}` } };
+  }
+  const data = result.data;
+  if (!result.ok) {
     setStatus(data.error || "插入失败");
     return;
   }
   const part = data.offset > 0 || hasWaveSel() ? `选区 ${fmtDur(data.length)}` : "整个文件";
   setStatus(`已插入${part}到「${data.track}」，从光标处开始`);
-  loadSaved();
 }
 
 // 收藏 / 最近插入
