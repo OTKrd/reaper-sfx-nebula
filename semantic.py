@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -24,11 +25,15 @@ DATA_DIR = layout_build.DATA_DIR / "semantic"
 META_PATH = DATA_DIR / "meta.json"
 VECTOR_PATH = DATA_DIR / "vectors.npy"
 ID_PATH = DATA_DIR / "ids.npy"
+KEY_PATH = DATA_DIR / "keys.npy"
 TEXT_VERSION = "2"
 DIM = 384
 BATCH = 64
 TOP_K = 200
 MIN_SCORE = 0.82
+# 旧索引没有存文本指纹时，抽样核对旧向量还对不对得上现在的素材。每隔多少行抽一条。
+MIGRATE_STRIDE = 25
+MIGRATE_MIN_COS = 0.995
 
 _STOP = {
     "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "aac", "wma",
@@ -236,6 +241,113 @@ def _encode(texts: list[str]):
         )
 
 
+def _text_key(text: str) -> int:
+    """向量只取决于这段文本，用文本指纹判断旧向量能不能复用。"""
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "little", signed=True)
+
+
+def _reuse_old(vectors, keys, ids, texts) -> "np.ndarray":
+    """把旧索引里还能用的向量拷进新的 vectors，返回哪些行已经填好。
+
+    有旧指纹时按文本指纹对应，和文件编号无关。旧索引没有指纹（第一次升级）时，
+    只能按编号对应，再按块抽样重算核对，对不上的块整块重算。
+    """
+    total = len(keys)
+    filled = np.zeros(total, dtype=bool)
+    if not META_PATH.exists():
+        return filled
+    try:
+        meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return filled
+    if (
+        meta.get("model") != appconfig.get().semantic_model
+        or meta.get("text_version") != TEXT_VERSION
+        or meta.get("dim") != DIM
+    ):
+        return filled
+    old_vectors_path, old_ids_path = _active_paths()
+    old_keys_path = DATA_DIR / str(meta.get("keys") or "")
+    if not old_vectors_path.is_file() or not old_ids_path.is_file():
+        return filled
+    try:
+        old_vectors = np.load(old_vectors_path, mmap_mode="r")
+        if old_vectors.shape[1:] != (DIM,):
+            return filled
+        if meta.get("keys") and old_keys_path.is_file():
+            old_keys = np.load(old_keys_path)
+            if len(old_keys) != len(old_vectors):
+                return filled
+            position = {int(key): row for row, key in enumerate(old_keys.tolist())}
+            src = np.fromiter((position.get(int(key), -1) for key in keys.tolist()), dtype=np.int64, count=total)
+        else:
+            old_ids = np.load(old_ids_path)
+            if len(old_ids) != len(old_vectors):
+                return filled
+            position = {int(file_id): row for row, file_id in enumerate(old_ids.tolist())}
+            src = np.fromiter((position.get(int(file_id), -1) for file_id in ids.tolist()), dtype=np.int64, count=total)
+            src = _verify_by_sample(vectors, filled, src, old_vectors, texts)
+        hit = np.flatnonzero(src >= 0)
+        for start in range(0, len(hit), 65536):
+            rows = hit[start:start + 65536]
+            vectors[rows] = old_vectors[src[rows]]
+        filled[hit] = True
+        return filled
+    except Exception as exc:  # noqa: BLE001 - 复用失败就全量重算，不影响结果
+        print(f"[semantic] reuse skipped: {exc}", flush=True)
+        filled[:] = False
+        return filled
+    finally:
+        old_vectors = None  # noqa: F841 - 放开内存映射，后面要替换这个文件
+
+
+def _verify_by_sample(vectors, filled, src, old_vectors, texts):
+    """旧索引只能按编号对应时，按块核对：每块重算首尾两条，和旧向量几乎一样才整块复用。"""
+    total = len(src)
+    blocks = []
+    samples = []
+    for start in range(0, total, MIGRATE_STRIDE):
+        end = min(start + MIGRATE_STRIDE, total) - 1
+        if (src[start:end + 1] < 0).any():
+            src[start:end + 1] = -1
+            continue
+        picks = [start] if start == end else [start, end]
+        blocks.append((start, end, len(samples), len(picks)))
+        samples.extend(picks)
+    if not samples:
+        return src
+    _set(phase="encode", message=f"正在核对旧的语义索引（抽样 {len(samples):,} 条）…")
+    fresh = np.empty((len(samples), DIM), dtype=np.float32)
+    for start in range(0, len(samples), BATCH * 8):
+        chunk = samples[start:start + BATCH * 8]
+        fresh[start:start + len(chunk)] = _encode([texts[i] for i in chunk])
+    rows = np.asarray(samples, dtype=np.int64)
+    old = np.asarray(old_vectors[src[rows]], dtype=np.float32)
+    cos = np.sum(fresh * old, axis=1) / (np.linalg.norm(fresh, axis=1) * np.linalg.norm(old, axis=1) + 1e-12)
+    vectors[rows] = fresh.astype(np.float16)
+    filled[rows] = True
+    rejected = 0
+    for start, end, offset, count in blocks:
+        if (cos[offset:offset + count] < MIGRATE_MIN_COS).any():
+            src[start:end + 1] = -1
+            rejected += 1
+    src[rows] = -1  # 抽样行已经用新算的向量
+    print(f"[semantic] legacy check: {len(blocks) - rejected}/{len(blocks)} blocks reusable", flush=True)
+    return src
+
+
+def _cleanup_stale(keep: set[str]) -> None:
+    for path in DATA_DIR.glob("*.npy"):
+        if path.name in keep or ".build." in path.name:
+            continue
+        if path.name.split(".")[0] not in {"vectors", "ids", "keys"}:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def _build(job: int) -> None:
     def report(**kwargs) -> bool:
         return _set_job(job, **kwargs)
@@ -255,39 +367,50 @@ def _build(job: int) -> None:
             return
         texts = [passage(searchable_text(path or "", album)) for _, path, album in rows]
         ids = np.asarray([row[0] for row in rows], dtype=np.int32)
-        if not report(phase="encode", message=f"正在为 {total:,} 条素材建立语义索引", progress=0.08):
-            return
+        keys = np.asarray([_text_key(text) for text in texts], dtype=np.int64)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         vector_tmp = DATA_DIR / "vectors.build.npy"
         id_tmp = DATA_DIR / "ids.build.npy"
-        if vector_tmp.exists():
-            vector_tmp.unlink()
-        if id_tmp.exists():
-            id_tmp.unlink()
+        key_tmp = DATA_DIR / "keys.build.npy"
+        for tmp in (vector_tmp, id_tmp, key_tmp):
+            if tmp.exists():
+                tmp.unlink()
         vectors = np.lib.format.open_memmap(vector_tmp, mode="w+", dtype=np.float16, shape=(total, DIM))
+        if not report(phase="read", message="正在对比旧的语义索引…", progress=0.06):
+            del vectors
+            return
+        reused = _reuse_old(vectors, keys, ids, texts)
+        todo = np.flatnonzero(~reused)
+        need = len(todo)
+        print(f"[semantic] reuse {total - need:,}, encode {need:,}", flush=True)
+        if not report(phase="encode", message=f"复用 {total - need:,} 条，需要计算 {need:,} 条", progress=0.08):
+            del vectors
+            return
         done = 0
-        while done < total:
+        while done < need:
             if _job != job:
                 del vectors
                 return
-            end = min(done + BATCH * 8, total)
-            embedded = _encode(texts[done:end])
+            chunk = todo[done:done + BATCH * 8]
+            embedded = _encode([texts[i] for i in chunk])
             if embedded.shape[1] != DIM:
                 raise RuntimeError(f"向量维度是 {embedded.shape[1]}，不是 {DIM}")
-            vectors[done:end] = embedded.astype(np.float16)
-            done = end
+            vectors[chunk] = embedded.astype(np.float16)
+            done += len(chunk)
             report(
                 phase="encode",
-                progress=0.08 + 0.9 * done / total,
-                message=f"语义索引 {done:,}/{total:,}",
+                progress=0.08 + 0.9 * done / need,
+                message=f"语义索引 {done:,}/{need:,}（复用 {total - need:,} 条）",
             )
         vectors.flush()
         del vectors
         if _job != job:
             return
         np.save(id_tmp, ids)
+        np.save(key_tmp, keys)
         vector_file = _replace_retry(vector_tmp, VECTOR_PATH)
         id_file = _replace_retry(id_tmp, ID_PATH)
+        key_file = _replace_retry(key_tmp, KEY_PATH)
         meta = {
             "model": appconfig.get().semantic_model,
             "text_version": TEXT_VERSION,
@@ -296,11 +419,13 @@ def _build(job: int) -> None:
             "source_mtime_ns": _source_mtime(),
             "vectors": vector_file.name,
             "ids": id_file.name,
+            "keys": key_file.name,
         }
         META_PATH.write_text(json.dumps(meta), encoding="utf-8")
+        _cleanup_stale({vector_file.name, id_file.name, key_file.name})
         _load_index()
         report(ready=True, phase="ready", progress=1, message="语义检索已就绪", error=None, count=total)
-        print(f"[semantic] indexed {total} files", flush=True)
+        print(f"[semantic] indexed {total} files ({need} encoded)", flush=True)
     except Exception as exc:  # noqa: BLE001
         report(ready=False, phase="error", message="语义索引失败", error=str(exc), progress=0)
         print(f"[semantic] build failed: {exc}", flush=True)
@@ -345,6 +470,30 @@ def search(text: str, limit: int = TOP_K) -> list[tuple[int, float]]:
         return []
     floor = max(MIN_SCORE, hits[0][1] - 0.05)
     return [item for item in hits if item[1] >= floor]
+
+
+def similar(file_id: int, limit: int = TOP_K) -> list[tuple[int, float]] | None:
+    """按语义向量找和某个文件最像的素材，不含它自己。文件不在索引里时返回 None。"""
+    index = _index
+    if index is None or not status().get("ready"):
+        return None
+    ids = index["ids"]
+    where = np.flatnonzero(np.asarray(ids) == int(file_id))
+    if where.size == 0:
+        return None
+    vectors = index["vectors"]
+    query = np.asarray(vectors[int(where[0])], dtype=np.float32)
+    scores = np.empty(len(vectors), dtype=np.float32)
+    step = 65536
+    for start in range(0, len(vectors), step):
+        scores[start:start + step] = vectors[start:start + step].astype(np.float32) @ query
+    scores[where] = -1.0
+    count = min(limit, len(scores) - where.size)
+    if count <= 0:
+        return []
+    picked = np.argpartition(scores, -count)[-count:]
+    picked = picked[np.argsort(scores[picked])[::-1]]
+    return [(int(ids[i]), round(float(scores[i]), 4)) for i in picked]
 
 
 def merge(text: str, fts_ids: list[int], semantic_hits: list[tuple[int, float]]) -> list[int]:

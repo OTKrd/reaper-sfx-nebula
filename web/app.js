@@ -480,7 +480,7 @@ function renderSelection() {
   const name = document.getElementById("detail-name");
   const meta = document.getElementById("detail-meta");
   const path = document.getElementById("detail-path");
-  const fileButtons = ["insert", "insert-new", "reveal"];
+  const fileButtons = ["insert", "insert-new", "reveal", "similar"];
   const selected = state.selected;
   if (!selected) {
     kicker.textContent = "未选中";
@@ -554,7 +554,8 @@ function clearSelection() {
 const waveCanvas = document.getElementById("wave");
 const waveCtx = waveCanvas.getContext("2d");
 const waveState = { id: null, peaks: null, duration: 0, token: 0, url: "" };
-let waveDrag = false;
+const waveSel = { start: null, end: null };
+let waveDrag = null;
 let audioCtx = null;
 
 function audioContext() {
@@ -580,7 +581,33 @@ function syncTransport() {
 function setWaveTime() {
   const duration = waveState.duration || player.duration || 0;
   const current = player.currentTime || 0;
-  document.getElementById("wave-time").textContent = `${fmtDur(current)} / ${fmtDur(duration || 0)}`;
+  let text = `${fmtDur(current)} / ${fmtDur(duration || 0)}`;
+  if (hasWaveSel()) {
+    const [a, b] = waveSelRange();
+    text += ` · 选区 ${fmtDur(a)}–${fmtDur(b)}`;
+  }
+  document.getElementById("wave-time").textContent = text;
+}
+
+function hasWaveSel() {
+  return waveSel.start != null && waveSel.end != null && Math.abs(waveSel.end - waveSel.start) >= 0.01;
+}
+
+function waveSelRange() {
+  return [Math.min(waveSel.start, waveSel.end), Math.max(waveSel.start, waveSel.end)];
+}
+
+function clearWaveSel() {
+  waveSel.start = null;
+  waveSel.end = null;
+}
+
+function waveTimeAt(clientX) {
+  const duration = waveState.duration || player.duration;
+  if (!duration) return null;
+  const rect = waveCanvas.getBoundingClientRect();
+  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  return ratio * duration;
 }
 
 function resizeWave() {
@@ -611,6 +638,15 @@ function paintWave() {
   }
   const duration = waveState.duration || player.duration || 0;
   const played = duration ? Math.min(1, (player.currentTime || 0) / duration) : 0;
+  if (duration && hasWaveSel()) {
+    const x0 = Math.min(waveSel.start, waveSel.end) / duration * width;
+    const x1 = Math.max(waveSel.start, waveSel.end) / duration * width;
+    waveCtx.fillStyle = "rgba(255, 214, 140, 0.16)";
+    waveCtx.fillRect(x0, 0, Math.max(1, x1 - x0), height);
+    waveCtx.strokeStyle = "rgba(255, 214, 140, 0.8)";
+    waveCtx.lineWidth = dpr;
+    waveCtx.strokeRect(x0, 0.5 * dpr, Math.max(1, x1 - x0), height - dpr);
+  }
   const columns = peaks.length;
   for (let i = 0; i < columns; i += 1) {
     const x = (i + 0.5) * width / columns;
@@ -652,6 +688,7 @@ function peaksFromBuffer(buffer, columns) {
 }
 
 function clearWaveform() {
+  clearWaveSel();
   waveState.token += 1;
   waveState.id = null;
   waveState.peaks = null;
@@ -666,6 +703,7 @@ function clearWaveform() {
 }
 
 function loadWaveform(id, autoplay) {
+  clearWaveSel();
   const token = ++waveState.token;
   waveState.id = id;
   waveState.peaks = null;
@@ -739,6 +777,16 @@ function togglePreview() {
   preview(state.selected.file.id);
 }
 
+function insertBody(id, mode) {
+  const body = { id, mode };
+  if (waveState.id === id && hasWaveSel()) {
+    const [a, b] = waveSelRange();
+    body.sel_start = a;
+    body.sel_end = b;
+  }
+  return body;
+}
+
 async function insert(mode) {
   if (!state.selected || !state.selected.file) return;
   const file = state.selected.file;
@@ -746,14 +794,15 @@ async function insert(mode) {
   const res = await fetch("/api/insert", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: file.id, mode }),
+    body: JSON.stringify(insertBody(file.id, mode)),
   });
   const data = await res.json();
   if (!res.ok) {
     setStatus(data.error || "插入失败");
     return;
   }
-  setStatus(`已插入到「${data.track}」，从光标处开始`);
+  const part = data.offset > 0 || hasWaveSel() ? `选区 ${fmtDur(data.length)}` : "整个文件";
+  setStatus(`已插入${part}到「${data.track}」，从光标处开始`);
 }
 
 function renderLibraries() {
@@ -812,19 +861,26 @@ async function runSearch() {
   const res = await fetch(`/api/search?${params}`);
   const data = await res.json();
   if (seq !== searchSeq) return;
-  if (data.error && !data.ids) {
+  applyHits(data, "");
+}
+
+function applyHits(data, label) {
+  if (data.error && (!data.ids || label)) {
     state.searchActive = false;
-    document.getElementById("search-meta").textContent = data.error;
+    state.hitIds = new Set();
+    state.hitClusters = new Map();
+    document.getElementById("search-meta").textContent = label ? `${label}：${data.error}` : data.error;
     requestDraw();
     return;
   }
   state.searchActive = true;
   state.hitIds = new Set(data.ids || []);
   state.hitClusters = new Map((data.clusters || []).map((item) => [item.id, item.hits]));
-  const shown = data.returned < data.total
+  let shown = data.returned < data.total
     ? `匹配 ${fmtNum(data.total)} 个，图上标出相关度最高的 ${fmtNum(data.returned)} 个`
     : `匹配 ${fmtNum(data.total)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
-  document.getElementById("search-meta").textContent = data.semantic_message
+  if (label) shown = `${label} · ${fmtNum(data.returned)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
+  document.getElementById("search-meta").textContent = data.semantic_message && !label
     ? `${shown} · ${data.semantic_message}`
     : shown;
   if (state.mode === "sonic") {
@@ -855,6 +911,25 @@ function scheduleSearch() {
   state.query = document.getElementById("q").value;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(runSearch, 260);
+}
+
+async function findSimilar() {
+  if (!state.selected || !state.selected.file) return;
+  const file = state.selected.file;
+  const seq = ++searchSeq;
+  const params = new URLSearchParams();
+  if (state.minDur != null) params.set("min_sec", String(state.minDur));
+  if (state.maxDur != null) params.set("max_sec", String(state.maxDur));
+  visibleDbParams(params);
+  setStatus("正在找相似…");
+  const res = await fetch(`/api/similar/${file.id}?${params}`);
+  const data = await res.json();
+  if (seq !== searchSeq) return;
+  const input = document.getElementById("q");
+  input.value = "";
+  state.query = "";
+  setStatus("");
+  applyHits(data, `和「${file.name}」相似`);
 }
 
 function readDuration() {
@@ -1146,21 +1221,55 @@ document.getElementById("loop").addEventListener("click", () => {
 });
 waveCanvas.addEventListener("pointerdown", (ev) => {
   if (!waveState.duration && !player.duration) return;
-  waveDrag = true;
+  const t = waveTimeAt(ev.clientX);
+  waveDrag = { x: ev.clientX, t, moved: false };
   waveCanvas.setPointerCapture(ev.pointerId);
-  seekWave(ev.clientX);
 });
 waveCanvas.addEventListener("pointermove", (ev) => {
   if (!waveDrag) return;
+  if (!waveDrag.moved && Math.abs(ev.clientX - waveDrag.x) < 4) return;
+  waveDrag.moved = true;
+  waveSel.start = waveDrag.t;
+  waveSel.end = waveTimeAt(ev.clientX);
+  paintWave();
+});
+waveCanvas.addEventListener("pointerup", (ev) => {
+  if (!waveDrag) return;
+  const dragged = waveDrag.moved;
+  waveDrag = null;
+  if (dragged && hasWaveSel()) {
+    player.currentTime = waveSelRange()[0];
+    paintWave();
+    return;
+  }
+  clearWaveSel();
   seekWave(ev.clientX);
 });
-waveCanvas.addEventListener("pointerup", () => {
-  waveDrag = false;
+waveCanvas.addEventListener("dblclick", () => {
+  clearWaveSel();
+  paintWave();
 });
+
+function keepInSelection() {
+  if (!hasWaveSel() || player.paused) return;
+  const [a, b] = waveSelRange();
+  if (player.currentTime >= b) {
+    if (player.loop) player.currentTime = a;
+    else {
+      player.pause();
+      player.currentTime = a;
+    }
+  }
+}
 player.addEventListener("play", () => {
   playing = true;
+  if (hasWaveSel()) {
+    const [a, b] = waveSelRange();
+    if (player.currentTime < a || player.currentTime >= b) player.currentTime = a;
+  }
   syncTransport();
   requestAnimationFrame(function tick() {
+    keepInSelection();
     paintWave();
     if (!player.paused && !player.ended) requestAnimationFrame(tick);
   });
@@ -1172,6 +1281,7 @@ player.addEventListener("pause", () => {
 player.addEventListener("timeupdate", paintWave);
 document.getElementById("insert").addEventListener("click", () => insert("cursor"));
 document.getElementById("insert-new").addEventListener("click", () => insert("new_track"));
+document.getElementById("similar").addEventListener("click", findSimilar);
 document.getElementById("reveal").addEventListener("click", async () => {
   if (!state.selected || !state.selected.file) return;
   const res = await fetch("/api/reveal", {

@@ -443,6 +443,18 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
             "semantic_message": message if not sem_state.get("ready") else "",
         }
 
+    fts_set = set(fts_ids)
+    semantic_only = sum(1 for file_id, _score in sem_hits if file_id not in fts_set)
+    semantic_message = ""
+    if not sem_state.get("ready"):
+        semantic_message = sem_state.get("message") or "语义索引还在建立"
+    elif sem_hits:
+        semantic_message = f"语义 {len(sem_hits)} 条"
+    return hits_payload(ids, int(fts_total) + semantic_only, semantic_message)
+
+
+def hits_payload(ids: list[int], total: int, semantic_message: str = "") -> dict:
+    """把一串文件编号换成前端要的形状：保留在星图上的文件，以及每个星团命中多少。"""
     places: dict[int, int] = {}
     if NEBULA_DB.exists():
         neb = connect_nebula()
@@ -467,15 +479,8 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
         hits[cluster_id] = hits.get(cluster_id, 0) + 1
         if len(kept) < 8000:
             kept.append(file_id)
-    fts_set = set(fts_ids)
-    semantic_only = sum(1 for file_id, _score in sem_hits if file_id not in fts_set)
-    semantic_message = ""
-    if not sem_state.get("ready"):
-        semantic_message = sem_state.get("message") or "语义索引还在建立"
-    elif sem_hits:
-        semantic_message = f"语义 {len(sem_hits)} 条"
     return {
-        "total": int(fts_total) + semantic_only,
+        "total": int(total),
         "returned": len(kept),
         "ids": kept,
         "clusters": [{"id": cid, "hits": n} for cid, n in hits.items()],
@@ -483,12 +488,31 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
     }
 
 
-def insert_into_reaper(path: str, new_track: bool, fallback_length: float) -> dict:
+def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: float | None) -> dict:
+    if not semantic.status().get("ready"):
+        return {"total": 0, "returned": 0, "ids": [], "clusters": [],
+                "error": semantic.status().get("message") or "语义索引还没就绪"}
+    hits = semantic.similar(file_id)
+    if hits is None:
+        return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "语义索引里没有这个文件"}
+    ids = _filter_ids([item for item, _score in hits], dbs, min_sec, max_sec)
+    if not ids:
+        return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "没有找到相似的素材"}
+    return hits_payload(ids, len(ids), f"按语义找相似，前 {len(ids)} 条")
+
+
+def insert_into_reaper(path: str, new_track: bool, fallback_length: float,
+                       sel_start: float | None = None, sel_end: float | None = None) -> dict:
     import reapy
     from reapy import reascript_api as RPR
 
     if not reapy.dist_api_is_enabled():
         reapy.reconnect()
+    if not reapy.dist_api_is_enabled():
+        raise RuntimeError(
+            "连不上 REAPER 里的 reapy 服务。请在 REAPER 动作列表里运行 "
+            "「Custom: activate_reapy_server.py」，并确认 Web 控制面（端口 2307）已开启，然后再插入"
+        )
     project = reapy.Project()
     stem = Path(path).stem[:64]
     with reapy.inside_reaper():
@@ -509,9 +533,19 @@ def insert_into_reaper(path: str, new_track: bool, fallback_length: float) -> di
             length = float(length or 0)
             if length <= 0:
                 length = float(fallback_length or 0) or 1.0
+            offset = 0.0
+            if sel_start is not None and sel_end is not None:
+                offset = max(0.0, min(float(sel_start), length))
+                end = max(offset, min(float(sel_end), length))
+                if end - offset >= 0.005:
+                    length = end - offset
+                else:
+                    offset = 0.0
             item = track.add_item(start=pos, length=length)
             take = item.add_take()
             RPR.SetMediaItemTake_Source(take.id, src)
+            if offset > 0:
+                RPR.SetMediaItemTakeInfo_Value(take.id, "D_STARTOFFS", offset)
             RPR.UpdateItemInProject(item.id)
             RPR.SelectAllMediaItems(project.id, False)
             RPR.SetMediaItemSelected(item.id, True)
@@ -520,7 +554,7 @@ def insert_into_reaper(path: str, new_track: bool, fallback_length: float) -> di
             track_name = track.name or stem
         finally:
             project.end_undo_block("音效星云插入")
-    return {"track": track_name, "position": pos, "length": length}
+    return {"track": track_name, "position": pos, "length": length, "offset": offset}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -561,6 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_file(path)
             elif path == "/api/search":
                 self.handle_search(qs)
+            elif path.startswith("/api/similar/"):
+                self.handle_similar(path, qs)
             elif path == "/api/sonic":
                 self.send_json(self._sonic_snapshot(qs))
             elif path.startswith("/api/audio/"):
@@ -707,6 +743,15 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.OperationalError as exc:
             self.send_json({"error": f"搜索失败：{exc}", "total": 0, "ids": [], "clusters": []}, 400)
 
+    def handle_similar(self, path: str, qs: dict) -> None:
+        try:
+            file_id = int(path.rsplit("/", 1)[-1])
+        except ValueError:
+            self.send_json({"error": "文件编号不对"}, 400)
+            return
+        dbs = qs.get("db") or []
+        self.send_json(similar_files(file_id, dbs, _float_arg(qs, "min_sec"), _float_arg(qs, "max_sec")))
+
     def handle_audio(self, path: str) -> None:
         try:
             file_id = int(path.rsplit("/", 1)[-1])
@@ -735,8 +780,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "文件不在磁盘上，可能是失效路径"}, 404)
             return
         new_track = body.get("mode") == "new_track"
+        sel_start = _optional_float(body.get("sel_start"))
+        sel_end = _optional_float(body.get("sel_end"))
+        if sel_start is None or sel_end is None or sel_end <= sel_start:
+            sel_start = sel_end = None
         try:
-            placed = insert_into_reaper(row["path"], new_track, float(row["duration"] or 0))
+            placed = insert_into_reaper(row["path"], new_track, float(row["duration"] or 0), sel_start, sel_end)
         except Exception as exc:  # noqa: BLE001
             self.send_json({"error": f"没能插入 REAPER：{exc}"}, 503)
             return

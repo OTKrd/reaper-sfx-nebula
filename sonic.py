@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -11,7 +12,7 @@ import layout_build
 SFX_DB = layout_build.SFX_DB
 NEBULA_DB = layout_build.NEBULA_DB
 FEAT_DB = layout_build.DATA_DIR / "features.sqlite"
-FEATURE_VERSION = "1"
+FEATURE_VERSION = "2"
 LIMIT = 500
 MAX_SECONDS = 1.0
 MIN_SECONDS = 0.02
@@ -261,33 +262,39 @@ def _open_features() -> sqlite3.Connection:
         )
         """
     )
+    row = con.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+    if row is None or row[0] != FEATURE_VERSION:
+        # 版本 2 起按文件路径缓存：素材索引重建后文件编号会变，路径不会。
+        con.execute("DROP TABLE IF EXISTS feat")
+        con.execute(
+            "INSERT INTO meta (key, value) VALUES ('version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (FEATURE_VERSION,),
+        )
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS feat (
-            file_id INTEGER PRIMARY KEY,
+            path TEXT PRIMARY KEY,
             size INTEGER NOT NULL,
             mtime INTEGER NOT NULL,
             vec BLOB NOT NULL
         )
         """
     )
-    row = con.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
-    if row is None or row[0] != FEATURE_VERSION:
-        con.execute("DELETE FROM feat")
-        con.execute(
-            "INSERT INTO meta (key, value) VALUES ('version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (FEATURE_VERSION,),
-        )
     return con
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
 
 
 def _vector_for(con: sqlite3.Connection, row: dict):
     import numpy as np
 
+    key = _path_key(row["path"])
     cached = con.execute(
-        "SELECT size, mtime, vec FROM feat WHERE file_id = ?",
-        (row["id"],),
+        "SELECT size, mtime, vec FROM feat WHERE path = ?",
+        (key,),
     ).fetchone()
     if cached and cached[0] == row["size"] and cached[1] == row["mtime"]:
         vec = np.frombuffer(cached[2], dtype=np.float32).copy()
@@ -297,9 +304,9 @@ def _vector_for(con: sqlite3.Connection, row: dict):
     if vec is None:
         return None, False
     con.execute(
-        "INSERT INTO feat (file_id, size, mtime, vec) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(file_id) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, vec = excluded.vec",
-        (row["id"], row["size"], row["mtime"], vec.tobytes()),
+        "INSERT INTO feat (path, size, mtime, vec) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, vec = excluded.vec",
+        (key, row["size"], row["mtime"], vec.tobytes()),
     )
     return vec, False
 
