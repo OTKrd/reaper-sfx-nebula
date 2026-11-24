@@ -974,6 +974,17 @@ def port_is_ours(host: str, port: int) -> bool:
         return False
 
 
+def write_ready_file(url: str) -> None:
+    """--ready-file <路径>：服务能连上后把地址写进去。REAPER 里的启动脚本靠它判断什么时候开窗口。"""
+    if "--ready-file" not in sys.argv:
+        return
+    try:
+        target = Path(sys.argv[sys.argv.index("--ready-file") + 1])
+        target.write_text(url, encoding="utf-8")
+    except (IndexError, OSError) as exc:
+        log(f"写不了就绪文件：{exc}")
+
+
 def main() -> None:
     cfg = appconfig.load()
     missing = deps.check(cfg)
@@ -990,6 +1001,7 @@ def main() -> None:
     if port_is_ours(host, port):
         url = f"http://{host}:{port}/"
         log(f"音效星云已经在运行：{url}")
+        write_ready_file(url)
         if not no_browser:
             webbrowser.open(url)
         return
@@ -1021,6 +1033,7 @@ def main() -> None:
     semantic.ensure_async()
     url = f"http://{host}:{port}/"
     log(f"音效星云：{url}")
+    write_ready_file(url)
     if not no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
