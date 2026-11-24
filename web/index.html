@@ -21,13 +21,11 @@
       <input id="q" type="search" placeholder="中文或英文，例如 脚步、金属摩擦" autocomplete="off">
     </label>
     <p id="search-meta" class="meta"></p>
-    <p id="semantic-line" class="meta"></p>
-
-    <div class="mode" role="group" aria-label="排列方式">
-      <button type="button" id="mode-folder" class="mode-btn on">文件夹</button>
-      <button type="button" id="mode-sonic" class="mode-btn">听感</button>
+    <div id="results-bar" class="results-bar" hidden>
+      <button type="button" id="results-exit" class="primary">返回星云</button>
+      <button type="button" id="results-toggle" hidden>在星图里看</button>
     </div>
-    <p id="sonic-note" class="meta"></p>
+    <p id="semantic-line" class="meta"></p>
 
     <div class="dur">
       <span>时长（秒）</span>

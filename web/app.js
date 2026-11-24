@@ -20,8 +20,9 @@ const state = {
   searchActive: false,
   hitIds: new Set(),
   hitClusters: new Map(),
-  mode: "folder",
-  sonic: null,
+  results: null,
+  resultsHidden: false,
+  clusterById: new Map(),
   fileCache: new Map(),
   inflight: new Set(),
   selected: null,
@@ -92,17 +93,17 @@ function animateCam(to) {
   requestAnimationFrame(step);
 }
 
-function fitBounds(bounds, animate) {
+function fitCam(bounds) {
   const w = Math.max(24, bounds.maxX - bounds.minX);
   const h = Math.max(24, bounds.maxY - bounds.minY);
   const [cssW, cssH] = cssSize();
   const k = Math.min((cssW - viewLeft - 80) / w, (cssH - transportH - 36) / h);
-  state.fitK = k;
-  const next = {
-    x: (bounds.minX + bounds.maxX) / 2,
-    y: (bounds.minY + bounds.maxY) / 2,
-    k,
-  };
+  return { x: (bounds.minX + bounds.maxX) / 2, y: (bounds.minY + bounds.maxY) / 2, k };
+}
+
+function fitBounds(bounds, animate) {
+  const next = fitCam(bounds);
+  state.fitK = next.k;
   if (animate) animateCam(next);
   else {
     cam.x = next.x;
@@ -202,8 +203,13 @@ function draw() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.drawImage(dust, 0, 0);
-  if (state.mode === "sonic" && state.sonic) {
-    drawSonic();
+  if (state.trans) {
+    drawTransition();
+    return;
+  }
+  if (resultsActive()) {
+    drawResultsDecor(1);
+    drawResultsPoints();
     return;
   }
 
@@ -258,29 +264,364 @@ function hueFor(db) {
   return lib ? lib.hue : 210;
 }
 
-function drawSonic() {
+function resultsActive() {
+  return Boolean(state.searchActive && state.results && !state.resultsHidden);
+}
+
+function groupHue(g) {
+  const k = state.results ? Math.max(1, state.results.groups.length) : 1;
+  return g < 0 ? 48 : Math.round((200 + (g * 360) / k) % 360);
+}
+
+function resultPointVisible(point) {
+  return !state.hidden.has(point.db) && durationOk(point.duration);
+}
+
+function resultStyle(point) {
+  const n = Math.max(1, state.results.n);
+  const t = point.rank < 0 ? 0 : point.rank / n;
+  const dur = point.duration || 0.25;
+  const rad = point.rank < 0 ? 7 : Math.max(2.4, Math.min(6.4, 1.9 + Math.sqrt(dur) * 1.2)) * (1.12 - 0.35 * t);
+  return { hue: groupHue(point.g), alpha: point.rank < 0 ? 1 : 0.98 - 0.5 * t, rad };
+}
+
+function drawResultPoint(point, sx, sy, style, alphaScale, selectedId) {
+  ctx.beginPath();
+  ctx.fillStyle = point.rank < 0 ? `rgba(255, 244, 214, ${alphaScale})` : hsla(style.hue, style.alpha * alphaScale);
+  ctx.arc(sx, sy, style.rad, 0, Math.PI * 2);
+  ctx.fill();
+  if (point.rank < 0) {
+    ctx.drawImage(glow(48, 1), sx - 34, sy - 34, 68, 68);
+  }
+  if (point.id === selectedId) {
+    ctx.beginPath();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.5;
+    ctx.arc(sx, sy, style.rad + 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function resultPoints() {
+  const r = state.results;
+  return r.seed ? [r.seed, ...r.points] : r.points;
+}
+
+function drawResultsPoints() {
   const [w, h] = cssSize();
+  const selectedId = state.selected && state.selected.file ? state.selected.file.id : null;
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = "source-over";
-  const selectedId = state.selected && state.selected.file ? state.selected.file.id : null;
-  for (const point of state.sonic.points) {
-    if (state.hidden.has(point.db)) continue;
-    if (!durationOk(point.duration)) continue;
+  const list = resultPoints();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const point = list[i];
+    if (!resultPointVisible(point)) continue;
     const [sx, sy] = worldToScreen(point.x, point.y);
     if (sx < viewLeft - 20 || sx > w + 20 || sy < -20 || sy > h + 20) continue;
-    const hue = hueFor(point.db);
-    const rad = Math.max(2.2, Math.min(6.5, 1.6 + Math.sqrt(point.duration || 0.3) * 1.2));
+    drawResultPoint(point, sx, sy, resultStyle(point), 1, selectedId);
+  }
+}
+
+function drawResultsDecor(alpha) {
+  const r = state.results;
+  if (!r || alpha <= 0) return;
+  const [cx, cy] = worldToScreen(0, 0);
+  const R = r.radius * cam.k;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = 1;
+  for (const f of [0.34, 0.67, 1]) {
     ctx.beginPath();
-    ctx.fillStyle = hsla(hue, 0.95);
-    ctx.arc(sx, sy, rad, 0, Math.PI * 2);
-    ctx.fill();
-    if (point.id === selectedId) {
+    ctx.strokeStyle = `rgba(190, 205, 255, ${f === 1 ? 0.14 : 0.08})`;
+    ctx.setLineDash(f === 1 ? [] : [3, 6]);
+    ctx.arc(cx, cy, R * f + 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  if (r.groups.length > 1) {
+    ctx.strokeStyle = "rgba(190, 205, 255, 0.07)";
+    for (const g of r.groups) {
       ctx.beginPath();
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.5;
-      ctx.arc(sx, sy, rad + 4, 0, Math.PI * 2);
+      ctx.moveTo(cx + Math.cos(g.a0) * R * 0.1, cy + Math.sin(g.a0) * R * 0.1);
+      ctx.lineTo(cx + Math.cos(g.a0) * (R + 4), cy + Math.sin(g.a0) * (R + 4));
       ctx.stroke();
     }
+  }
+  ctx.font = "11px Segoe UI, Microsoft YaHei, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(200, 210, 240, 0.45)";
+  ctx.fillText(r.seed ? "" : "越靠中心越相关", cx, cy + R + 18);
+  ctx.font = "600 12px Segoe UI, Microsoft YaHei, sans-serif";
+  ctx.shadowColor = "rgba(0,0,0,0.85)";
+  ctx.shadowBlur = 6;
+  for (const g of r.groups) {
+    if (r.groups.length === 1) break;
+    const lx = cx + Math.cos(g.angle) * (R + 16);
+    const ly = cy + Math.sin(g.angle) * (R + 16);
+    const c = Math.cos(g.angle);
+    ctx.textAlign = c > 0.25 ? "left" : c < -0.25 ? "right" : "center";
+    ctx.fillStyle = `hsla(${groupHue(g.id)}, 80%, 78%, 0.95)`;
+    ctx.fillText(`${g.label}  ${g.n}`, lx, ly);
+  }
+  ctx.restore();
+}
+
+function hitTestResults(sx, sy) {
+  let best = null;
+  let bestD = 11;
+  for (const point of resultPoints()) {
+    if (!resultPointVisible(point)) continue;
+    const [fx, fy] = worldToScreen(point.x, point.y);
+    const d = Math.hypot(fx - sx, fy - sy);
+    if (d < bestD) {
+      bestD = d;
+      best = { type: "file", file: point, cluster: clusterInfo(point), sx: fx, sy: fy };
+    }
+  }
+  return best;
+}
+
+function clusterInfo(point) {
+  const cluster = state.clusterById.get(point.cluster_id);
+  if (cluster) return cluster;
+  const lib = state.libraries.find((item) => item.name === point.db);
+  const label = lib ? lib.label : point.db;
+  return { id: point.cluster_id, name: label, label, db: point.db, n: 0, min_d: 0, max_d: 0 };
+}
+
+function resultsBounds() {
+  const R = state.results.radius * 1.42 + 4;
+  return { minX: -R, minY: -R, maxX: R, maxY: R };
+}
+
+function screenWith(view, x, y) {
+  const [ox, oy] = origins();
+  return [(x - view.x) * view.k + ox, (y - view.y) * view.k + oy];
+}
+
+// 过渡：星星在屏幕坐标里从旧位置飞到新位置。
+function runTransition(items, toCam, decor, onDone) {
+  const token = {};
+  state.trans = { token, items, t: 0, decor, onDone };
+  anim = null;
+  cam.x = toCam.x;
+  cam.y = toCam.y;
+  cam.k = toCam.k;
+  const t0 = performance.now();
+  function step(now) {
+    if (!state.trans || state.trans.token !== token) return;
+    state.trans.t = Math.min(1, (now - t0) / 700);
+    draw();
+    if (state.trans.t < 1) requestAnimationFrame(step);
+    else {
+      const done = state.trans.onDone;
+      state.trans = null;
+      if (done) done();
+      requestDraw();
+    }
+  }
+  requestAnimationFrame(step);
+}
+
+function endTransition() {
+  if (!state.trans) return;
+  state.trans.t = 1;
+  const done = state.trans;
+  state.trans = null;
+  if (done.onDone) done.onDone();
+  requestDraw();
+}
+
+function drawTransition() {
+  const tr = state.trans;
+  const t = tr.t;
+  const e = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+  if (tr.decor) drawResultsDecor(Math.max(0, (t - 0.55) / 0.45));
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
+  for (const item of tr.items) {
+    const sx = item.x0 + (item.x1 - item.x0) * e;
+    const sy = item.y0 + (item.y1 - item.y0) * e;
+    const style = {
+      hue: item.h0 + (item.h1 - item.h0) * e,
+      alpha: item.a0 + (item.a1 - item.a0) * e,
+      rad: item.r0 + (item.r1 - item.r0) * e,
+    };
+    drawResultPoint(item.point, sx, sy, style, 1, null);
+  }
+}
+
+function globalStarScreen(point, view) {
+  const cluster = state.clusterById.get(point.cluster_id);
+  if (!cluster) return null;
+  const files = state.fileCache.get(cluster.id);
+  let wx = cluster.x;
+  let wy = cluster.y;
+  const file = files && files.find((item) => item.id === point.id);
+  if (file) [wx, wy] = starWorld(cluster, file.ord, cluster.n || files.length);
+  else {
+    const a = (point.rank + 1) * GOLDEN;
+    const rr = cluster.r * 0.5 * Math.sqrt(((point.rank % 37) + 0.5) / 37);
+    wx += Math.cos(a) * rr;
+    wy += Math.sin(a) * rr;
+  }
+  return screenWith(view, wx, wy);
+}
+
+function enterResults(view) {
+  const prev = state.results && !state.resultsHidden ? state.results : null;
+  const prevCam = { x: cam.x, y: cam.y, k: cam.k };
+  const prevPos = new Map();
+  if (prev) {
+    for (const point of prev.seed ? [prev.seed, ...prev.points] : prev.points) {
+      const style = resultStyle(point);
+      const [sx, sy] = screenWith(prevCam, point.x, point.y);
+      prevPos.set(point.id, { sx, sy, style });
+    }
+  } else if (!state.globalCam) {
+    state.globalCam = prevCam;
+    state.globalFitK = state.fitK;
+  }
+  state.results = view;
+  state.resultsHidden = false;
+  const toCam = fitCam(resultsBounds());
+  state.fitK = toCam.k;
+  const [w, h] = cssSize();
+  const items = [];
+  for (const point of resultPoints()) {
+    if (!resultPointVisible(point)) continue;
+    const style = resultStyle(point);
+    const [x1, y1] = screenWith(toCam, point.x, point.y);
+    const old = prevPos.get(point.id);
+    let x0;
+    let y0;
+    let r0 = 1.4;
+    let a0 = 0.1;
+    let h0 = style.hue;
+    if (old) {
+      [x0, y0] = [old.sx, old.sy];
+      [r0, a0, h0] = [old.style.rad, old.style.alpha, old.style.hue];
+    } else {
+      const from = prev ? null : globalStarScreen(point, prevCam);
+      if (from) [x0, y0] = from;
+      else {
+        const [cx, cy] = screenWith(toCam, 0, 0);
+        [x0, y0] = [cx, cy];
+      }
+      a0 = 0.35;
+    }
+    if (x0 < -200 || x0 > w + 200 || y0 < -200 || y0 > h + 200) {
+      x0 = Math.max(-40, Math.min(w + 40, x0));
+      y0 = Math.max(-40, Math.min(h + 40, y0));
+    }
+    items.push({ point, x0, y0, x1, y1, r0, r1: style.rad, a0, a1: style.alpha, h0, h1: style.hue });
+  }
+  runTransition(items, toCam, true, null);
+}
+
+function leaveResults(animate) {
+  const view = state.results;
+  const back = state.globalCam || (state.bounds ? fitCam(state.bounds) : { x: cam.x, y: cam.y, k: cam.k });
+  const fitK = state.globalFitK || (state.bounds ? fitCam(state.bounds).k : state.fitK);
+  const wasShown = resultsActive() || (view && !state.resultsHidden);
+  state.results = null;
+  state.resultsHidden = false;
+  state.globalCam = null;
+  state.globalFitK = null;
+  updateResultsToggle();
+  if (!view || !wasShown || !animate) {
+    if (wasShown) {
+      cam.x = back.x;
+      cam.y = back.y;
+      cam.k = back.k;
+      state.fitK = fitK;
+    }
+    requestDraw();
+    return;
+  }
+  const fromCam = { x: cam.x, y: cam.y, k: cam.k };
+  const items = [];
+  const [w, h] = cssSize();
+  for (const point of view.seed ? [view.seed, ...view.points] : view.points) {
+    if (state.hidden.has(point.db) || !durationOk(point.duration)) continue;
+    const n = Math.max(1, view.n);
+    const t = point.rank < 0 ? 0 : point.rank / n;
+    const style = { hue: Math.round((200 + (Math.max(0, point.g) * 360) / Math.max(1, view.groups.length)) % 360), alpha: 0.98 - 0.5 * t, rad: 3 };
+    const [x0, y0] = screenWith(fromCam, point.x, point.y);
+    const to = globalStarScreen(point, back) || [x0, y0];
+    const x1 = Math.max(-40, Math.min(w + 40, to[0]));
+    const y1 = Math.max(-40, Math.min(h + 40, to[1]));
+    items.push({ point, x0, y0, x1, y1, r0: style.rad, r1: 1.4, a0: style.alpha, a1: 0, h0: style.hue, h1: style.hue });
+  }
+  state.fitK = fitK;
+  runTransition(items, back, false, null);
+}
+
+function exitSearch() {
+  searchSeq += 1;
+  endTransition();
+  document.getElementById("q").value = "";
+  state.query = "";
+  state.searchActive = false;
+  state.hitIds = new Set();
+  state.hitClusters = new Map();
+  document.getElementById("search-meta").textContent = "";
+  const wasResults = resultsActive();
+  leaveResults(wasResults);
+  if (!wasResults && state.bounds) fitBounds(state.bounds, true);
+}
+
+function updateResultsToggle() {
+  const button = document.getElementById("results-toggle");
+  if (!button) return;
+  const show = Boolean(state.searchActive && state.results);
+  button.hidden = !show;
+  button.textContent = state.resultsHidden ? "回到结果视图" : "在星图里看";
+  document.getElementById("results-bar").hidden = !state.searchActive;
+}
+
+function toggleResults() {
+  if (!state.results) return;
+  endTransition();
+  if (state.resultsHidden) {
+    state.resultsHidden = false;
+    state.globalCam = { x: cam.x, y: cam.y, k: cam.k };
+    state.globalFitK = state.fitK;
+    fitBounds(resultsBounds(), true);
+  } else {
+    state.resultsHidden = true;
+    if (state.globalCam) {
+      cam.x = state.globalCam.x;
+      cam.y = state.globalCam.y;
+      cam.k = state.globalCam.k;
+      state.fitK = state.globalFitK || state.fitK;
+    }
+    state.globalCam = null;
+    fitMatchedClusters();
+  }
+  updateResultsToggle();
+}
+
+function fitMatchedClusters() {
+  const matched = state.clusters.filter((cluster) => state.hitClusters.get(cluster.id) > 0 && !state.hidden.has(cluster.db));
+  if (matched.length === 1) zoomToCluster(matched[0]);
+  else if (matched.length > 1 && matched.length <= 450) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const cluster of matched) {
+      minX = Math.min(minX, cluster.x - cluster.r);
+      maxX = Math.max(maxX, cluster.x + cluster.r);
+      minY = Math.min(minY, cluster.y - cluster.r);
+      maxY = Math.max(maxY, cluster.y + cluster.r);
+    }
+    fitBounds({ minX, minY, maxX, maxY }, true);
+  } else if (state.bounds) {
+    fitBounds(state.bounds, true);
+  } else {
+    requestDraw();
   }
 }
 
@@ -370,7 +711,8 @@ function ensureFiles(id) {
 }
 
 function hitTest(sx, sy) {
-  if (state.mode === "sonic" && state.sonic) return hitTestSonic(sx, sy);
+  if (state.trans) return null;
+  if (resultsActive()) return hitTestResults(sx, sy);
   let best = null;
   let bestD = 10;
   for (const cluster of state.clusters) {
@@ -408,36 +750,6 @@ function hitTest(sx, sy) {
   return bestCluster;
 }
 
-function hitTestSonic(sx, sy) {
-  let best = null;
-  let bestD = 12;
-  for (const point of state.sonic.points) {
-    if (state.hidden.has(point.db) || !durationOk(point.duration)) continue;
-    const [fx, fy] = worldToScreen(point.x, point.y);
-    const d = Math.hypot(fx - sx, fy - sy);
-    if (d <= 12 && d < bestD) {
-      bestD = d;
-      const lib = state.libraries.find((item) => item.name === point.db);
-      best = {
-        type: "file",
-        file: point,
-        cluster: {
-          id: point.cluster_id,
-          name: lib ? lib.label : point.db,
-          label: lib ? lib.label : point.db,
-          db: point.db,
-          n: state.sonic.points.length,
-          min_d: 0,
-          max_d: 0,
-        },
-        sx: fx,
-        sy: fy,
-      };
-    }
-  }
-  return best;
-}
-
 function fmtDur(seconds) {
   const s = Number(seconds) || 0;
   const m = Math.floor(s / 60);
@@ -455,7 +767,11 @@ function showTip(hit, x, y) {
     return;
   }
   if (hit.type === "file") {
-    const hot = state.searchActive && state.hitIds.has(hit.file.id) ? "匹配" : hit.cluster.name;
+    let hot = state.searchActive && state.hitIds.has(hit.file.id) ? "匹配" : hit.cluster.name;
+    if (resultsActive() && hit.file.rank != null) {
+      const group = state.results.groups[hit.file.g];
+      hot = hit.file.rank < 0 ? "找相似的起点" : `第 ${hit.file.rank + 1} 相关${group ? ` · ${group.label}` : ""}`;
+    }
     tip.innerHTML = `<b></b><span></span>`;
     tip.querySelector("b").textContent = hit.file.name;
     tip.querySelector("span").textContent = `${hit.cluster.label} · ${fmtDur(hit.file.duration)} · ${hot}`;
@@ -849,8 +1165,8 @@ async function runSearch() {
     state.hitIds = new Set();
     state.hitClusters = new Map();
     document.getElementById("search-meta").textContent = "";
-    if (state.mode === "sonic") startSonic();
-    else requestDraw();
+    endTransition();
+    leaveResults(true);
     return;
   }
   const params = new URLSearchParams();
@@ -865,45 +1181,40 @@ async function runSearch() {
 }
 
 function applyHits(data, label) {
+  endTransition();
   if (data.error && (!data.ids || label)) {
     state.searchActive = false;
     state.hitIds = new Set();
     state.hitClusters = new Map();
     document.getElementById("search-meta").textContent = label ? `${label}：${data.error}` : data.error;
-    requestDraw();
+    leaveResults(false);
     return;
   }
   state.searchActive = true;
   state.hitIds = new Set(data.ids || []);
   state.hitClusters = new Map((data.clusters || []).map((item) => [item.id, item.hits]));
+  const view = data.view && data.view.points && data.view.points.length ? data.view : null;
   let shown = data.returned < data.total
     ? `匹配 ${fmtNum(data.total)} 个，图上标出相关度最高的 ${fmtNum(data.returned)} 个`
     : `匹配 ${fmtNum(data.total)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
-  if (label) shown = `${label} · ${fmtNum(data.returned)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
+  if (view) {
+    shown = `匹配 ${fmtNum(data.total)} 个，结果视图显示最相关的 ${fmtNum(view.n)} 个，分 ${view.groups.length} 组`;
+  }
+  if (label) {
+    shown = view
+      ? `${label} · 最像的 ${fmtNum(view.n)} 个，分 ${view.groups.length} 组`
+      : `${label} · ${fmtNum(data.returned)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
+  }
   document.getElementById("search-meta").textContent = data.semantic_message && !label
     ? `${shown} · ${data.semantic_message}`
     : shown;
-  if (state.mode === "sonic") {
-    startSonic();
+  if (view) {
+    enterResults(view);
+    updateResultsToggle();
     return;
   }
-  const matched = state.clusters.filter((cluster) => state.hitClusters.get(cluster.id) > 0 && !state.hidden.has(cluster.db));
-  if (matched.length === 1) zoomToCluster(matched[0]);
-  else if (matched.length > 1 && matched.length <= 450) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const cluster of matched) {
-      minX = Math.min(minX, cluster.x - cluster.r);
-      maxX = Math.max(maxX, cluster.x + cluster.r);
-      minY = Math.min(minY, cluster.y - cluster.r);
-      maxY = Math.max(maxY, cluster.y + cluster.r);
-    }
-    fitBounds({ minX, minY, maxX, maxY }, true);
-  } else {
-    requestDraw();
-  }
+  leaveResults(false);
+  fitMatchedClusters();
 }
 
 let searchTimer = 0;
@@ -937,8 +1248,7 @@ function readDuration() {
   const max = document.getElementById("max-sec").value;
   state.minDur = min === "" ? null : Number(min);
   state.maxDur = max === "" ? null : Number(max);
-  if (state.mode === "sonic") startSonic();
-  else if (state.query.trim()) runSearch();
+  if (state.query.trim()) runSearch();
   else requestDraw();
 }
 
@@ -1021,14 +1331,15 @@ async function rebuildTarget(target, confirmText) {
 function applyOverview(data) {
   state.libraries = data.libraries || [];
   state.clusters = data.clusters || [];
+  state.clusterById = new Map(state.clusters.map((cluster) => [cluster.id, cluster]));
+  state.results = null;
+  state.resultsHidden = false;
+  state.globalCam = null;
+  state.trans = null;
+  updateResultsToggle();
   state.bounds = data.bounds;
-  state.mode = "folder";
-  state.sonic = null;
-  sonicSeq += 1;
   document.getElementById("summary").textContent =
     `${fmtNum(data.files)} 个文件 · ${fmtNum(state.clusters.length)} 个星团 · ${fmtNum(state.libraries.length)} 个素材库`;
-  document.getElementById("sonic-note").textContent = "";
-  setModeButtons();
   renderLibraries();
   renderSelection();
   resize();
@@ -1062,139 +1373,6 @@ async function boot() {
     setTimeout(boot, 700);
   }
 }
-
-function setModeButtons() {
-  document.getElementById("mode-folder").classList.toggle("on", state.mode !== "sonic");
-  document.getElementById("mode-sonic").classList.toggle("on", state.mode === "sonic");
-}
-
-function showFolder() {
-  sonicSeq += 1;
-  state.mode = "folder";
-  state.sonic = null;
-  document.getElementById("sonic-note").textContent = "";
-  setStatus("");
-  setModeButtons();
-  if (state.searchActive) {
-    const matched = state.clusters.filter((cluster) => state.hitClusters.get(cluster.id) > 0 && !state.hidden.has(cluster.db));
-    if (matched.length === 1) zoomToCluster(matched[0]);
-    else if (matched.length > 1) {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const cluster of matched) {
-        minX = Math.min(minX, cluster.x - cluster.r);
-        maxX = Math.max(maxX, cluster.x + cluster.r);
-        minY = Math.min(minY, cluster.y - cluster.r);
-        maxY = Math.max(maxY, cluster.y + cluster.r);
-      }
-      fitBounds({ minX, minY, maxX, maxY }, true);
-      return;
-    }
-  }
-  if (state.bounds) fitBounds(state.bounds, true);
-  else requestDraw();
-}
-
-let sonicSeq = 0;
-
-function startSonic() {
-  const seq = ++sonicSeq;
-  state.mode = "sonic";
-  setModeButtons();
-  const body = { min_sec: state.minDur, max_sec: state.maxDur };
-  if (state.searchActive && state.hitIds.size) {
-    body.ids = [...state.hitIds].slice(0, 500);
-    body.limited = state.hitIds.size > 500;
-  } else if (state.selected && state.selected.cluster && state.selected.cluster.id) {
-    body.cluster_id = state.selected.cluster.id;
-  } else {
-    state.mode = "folder";
-    setModeButtons();
-    setStatus("先进入一个星团，或先搜索，再按听感排列");
-    return;
-  }
-  document.getElementById("sonic-note").textContent = "正在分析音色…";
-  setStatus("正在分析音色…");
-  fetch("/api/sonic", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  })
-    .then((res) => res.json())
-    .then((started) => {
-      if (seq !== sonicSeq) return;
-      if (!started.ok) {
-        document.getElementById("sonic-note").textContent = started.error || "没能开始听感分析";
-        setStatus(started.error || "没能开始听感分析");
-        return;
-      }
-      pollSonic(seq, started.job);
-    })
-    .catch(() => {
-      if (seq !== sonicSeq) return;
-      setStatus("听感分析没有连上");
-    });
-}
-
-function pollSonic(seq, job) {
-  fetch(`/api/sonic?job=${job}`)
-    .then((res) => res.json())
-    .then((data) => {
-      if (seq !== sonicSeq || state.mode !== "sonic") return;
-      if (data.job !== job) return;
-      if (data.running) {
-        const text = data.message || "正在分析音色…";
-        document.getElementById("sonic-note").textContent = text;
-        setStatus(text);
-        setTimeout(() => pollSonic(seq, job), 400);
-        return;
-      }
-      if (data.error) {
-        document.getElementById("sonic-note").textContent = data.error;
-        setStatus(data.error);
-        return;
-      }
-      applySonic(data.result || {});
-    })
-    .catch(() => {
-      if (seq === sonicSeq) setTimeout(() => pollSonic(seq, job), 700);
-    });
-}
-
-function applySonic(result) {
-  const points = result.points || [];
-  if (!points.length) {
-    document.getElementById("sonic-note").textContent = result.note || "这些文件读不出音色";
-    setStatus(result.note || "这些文件读不出音色");
-    state.sonic = null;
-    requestDraw();
-    return;
-  }
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const point of points) {
-    minX = Math.min(minX, point.x);
-    maxX = Math.max(maxX, point.x);
-    minY = Math.min(minY, point.y);
-    maxY = Math.max(maxY, point.y);
-  }
-  const padX = Math.max(0.35, (maxX - minX) * 0.08);
-  const padY = Math.max(0.35, (maxY - minY) * 0.08);
-  state.sonic = {
-    points,
-    bounds: { minX: minX - padX, minY: minY - padY, maxX: maxX + padX, maxY: maxY + padY },
-  };
-  document.getElementById("sonic-note").textContent = result.note || "";
-  setStatus(result.note || "");
-  fitBounds(state.sonic.bounds, true);
-}
-
-document.getElementById("mode-folder").addEventListener("click", showFolder);
-document.getElementById("mode-sonic").addEventListener("click", startSonic);
 
 document.getElementById("q").addEventListener("input", scheduleSearch);
 document.getElementById("min-sec").addEventListener("change", readDuration);
@@ -1311,9 +1489,11 @@ document.getElementById("rebuild-semantic").addEventListener("click", () => {
   rebuildTarget("semantic", "重新计算语义索引？大约需要半小时。");
 });
 document.getElementById("fit").addEventListener("click", () => {
-  if (state.mode === "sonic" && state.sonic) fitBounds(state.sonic.bounds, true);
+  if (state.searchActive) exitSearch();
   else if (state.bounds) fitBounds(state.bounds, true);
 });
+document.getElementById("results-toggle").addEventListener("click", toggleResults);
+document.getElementById("results-exit").addEventListener("click", exitSearch);
 
 player.addEventListener("error", () => {
   if (!player.src) return;
@@ -1334,6 +1514,7 @@ window.addEventListener("keydown", (ev) => {
   } else if (ev.key === "Enter") {
     insert("cursor");
   } else if (ev.key === "Escape") {
+    if (!state.selected && state.searchActive) exitSearch();
     clearSelection();
     stopPreview();
   }
@@ -1341,6 +1522,7 @@ window.addEventListener("keydown", (ev) => {
 
 canvas.addEventListener("pointerdown", (ev) => {
   if (ev.button !== 0) return;
+  endTransition();
   drag = { x: ev.clientX, y: ev.clientY, camX: cam.x, camY: cam.y, moved: false };
   cancelAnim();
   canvas.classList.add("dragging");
@@ -1379,7 +1561,7 @@ canvas.addEventListener("pointerup", (ev) => {
 canvas.addEventListener("dblclick", (ev) => {
   const hit = hitTest(ev.offsetX, ev.offsetY);
   if (!hit) {
-    if (state.mode === "sonic" && state.sonic) fitBounds(state.sonic.bounds, true);
+    if (resultsActive()) fitBounds(resultsBounds(), true);
     else if (state.bounds) fitBounds(state.bounds, true);
     return;
   }
@@ -1389,6 +1571,7 @@ canvas.addEventListener("dblclick", (ev) => {
 
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
+  endTransition();
   cancelAnim();
   const before = screenToWorld(ev.offsetX, ev.offsetY);
   cam.k = clampK(cam.k * Math.exp(-ev.deltaY * 0.00115));

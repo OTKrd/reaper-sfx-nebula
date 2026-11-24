@@ -496,6 +496,22 @@ def similar(file_id: int, limit: int = TOP_K) -> list[tuple[int, float]] | None:
     return [(int(ids[i]), round(float(scores[i]), 4)) for i in picked]
 
 
+def vectors_for(file_ids: list[int]) -> "np.ndarray | None":
+    """取一批文件的语义向量（float32），顺序同 file_ids。索引没就绪或有文件不在索引里时返回 None。"""
+    index = _index
+    if index is None or not status().get("ready"):
+        return None
+    rows = index.get("rows")
+    if rows is None:
+        ids = np.asarray(index["ids"])
+        rows = {int(file_id): row for row, file_id in enumerate(ids.tolist())}
+        index["rows"] = rows
+    picked = [rows.get(int(file_id)) for file_id in file_ids]
+    if any(row is None for row in picked):
+        return None
+    return np.asarray(index["vectors"][np.asarray(picked, dtype=np.int64)], dtype=np.float32)
+
+
 def merge(text: str, fts_ids: list[int], semantic_hits: list[tuple[int, float]]) -> list[int]:
     semantic = {file_id: score for file_id, score in semantic_hits}
     fts_score = {file_id: 1 / (1 + index / 30) for index, file_id in enumerate(fts_ids)}

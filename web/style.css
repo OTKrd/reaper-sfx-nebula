@@ -103,19 +103,6 @@ h1 {
   border-color: rgba(190, 210, 255, 0.55);
 }
 
-.mode {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-}
-
-.mode-btn.on {
-  background: var(--accent);
-  color: #151821;
-  border-color: transparent;
-  font-weight: 650;
-}
-
 .dur {
   display: grid;
   grid-template-columns: auto 1fr auto 1fr;
@@ -411,3 +398,14 @@ button.rebuild { justify-self: start; }
 }
 
 .hidden { display: none !important; }
+
+.results-bar {
+  display: flex;
+  gap: 8px;
+}
+.results-bar[hidden], .results-bar button[hidden] { display: none; }
+.results-bar button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+

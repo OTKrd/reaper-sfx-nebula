@@ -22,8 +22,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 import appconfig
 import deps
 import layout_build
+import results_layout
 import semantic
-import sonic
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -420,7 +420,7 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
     sem_state = semantic.status()
     sem_hits: list[tuple[int, float]] = []
     if sem_state.get("ready"):
-        sem_hits = semantic.search(text)
+        sem_hits = semantic.search(text, limit=results_layout.LIMIT)
         if dbs or min_sec is not None or max_sec is not None:
             allowed = set(_filter_ids([file_id for file_id, _score in sem_hits], dbs, min_sec, max_sec))
             sem_hits = [item for item in sem_hits if item[0] in allowed]
@@ -450,23 +450,32 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
         semantic_message = sem_state.get("message") or "语义索引还在建立"
     elif sem_hits:
         semantic_message = f"语义 {len(sem_hits)} 条"
-    return hits_payload(ids, int(fts_total) + semantic_only, semantic_message)
+    return hits_payload(ids, int(fts_total) + semantic_only, semantic_message, query=text)
 
 
-def hits_payload(ids: list[int], total: int, semantic_message: str = "") -> dict:
-    """把一串文件编号换成前端要的形状：保留在星图上的文件，以及每个星团命中多少。"""
+def hits_payload(ids: list[int], total: int, semantic_message: str = "", seed_id: int | None = None,
+                 query: str = "") -> dict:
+    """把一串文件编号换成前端要的形状：保留在星图上的文件，每个星团命中多少，以及结果视图的排布。"""
     places: dict[int, int] = {}
+    cluster_names: dict[int, str] = {}
+    lookup = ids + ([seed_id] if seed_id is not None else [])
     if NEBULA_DB.exists():
         neb = connect_nebula()
         try:
-            for offset in range(0, len(ids), 600):
-                chunk = ids[offset:offset + 600]
+            for offset in range(0, len(lookup), 600):
+                chunk = lookup[offset:offset + 600]
                 marks = ",".join("?" * len(chunk))
                 for row in neb.execute(
                     f"SELECT file_id, cluster_id FROM cluster_file WHERE file_id IN ({marks})",
                     chunk,
                 ):
                     places[int(row["file_id"])] = int(row["cluster_id"])
+            top = list({places[i] for i in ids[:results_layout.LIMIT] if i in places})
+            for offset in range(0, len(top), 600):
+                chunk = top[offset:offset + 600]
+                marks = ",".join("?" * len(chunk))
+                for row in neb.execute(f"SELECT id, name FROM cluster WHERE id IN ({marks})", chunk):
+                    cluster_names[int(row["id"])] = row["name"] or ""
         finally:
             neb.close()
 
@@ -479,12 +488,18 @@ def hits_payload(ids: list[int], total: int, semantic_message: str = "") -> dict
         hits[cluster_id] = hits.get(cluster_id, 0) + 1
         if len(kept) < 8000:
             kept.append(file_id)
+    try:
+        view = results_layout.build(kept, places, SFX_DB, seed_id=seed_id, cluster_names=cluster_names, query=query)
+    except Exception:  # noqa: BLE001 - 结果视图排布失败时前端退回原来的高亮
+        log(traceback.format_exc())
+        view = None
     return {
         "total": int(total),
         "returned": len(kept),
         "ids": kept,
         "clusters": [{"id": cid, "hits": n} for cid, n in hits.items()],
         "semantic_message": semantic_message,
+        "view": view,
     }
 
 
@@ -492,13 +507,13 @@ def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: 
     if not semantic.status().get("ready"):
         return {"total": 0, "returned": 0, "ids": [], "clusters": [],
                 "error": semantic.status().get("message") or "语义索引还没就绪"}
-    hits = semantic.similar(file_id)
+    hits = semantic.similar(file_id, limit=results_layout.LIMIT)
     if hits is None:
         return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "语义索引里没有这个文件"}
     ids = _filter_ids([item for item, _score in hits], dbs, min_sec, max_sec)
     if not ids:
         return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "没有找到相似的素材"}
-    return hits_payload(ids, len(ids), f"按语义找相似，前 {len(ids)} 条")
+    return hits_payload(ids, len(ids), f"按语义找相似，前 {len(ids)} 条", seed_id=file_id)
 
 
 def insert_into_reaper(path: str, new_track: bool, fallback_length: float,
@@ -597,8 +612,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_search(qs)
             elif path.startswith("/api/similar/"):
                 self.handle_similar(path, qs)
-            elif path == "/api/sonic":
-                self.send_json(self._sonic_snapshot(qs))
             elif path.startswith("/api/audio/"):
                 self.handle_audio(path)
             elif path in ("/", "/index.html"):
@@ -632,16 +645,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_rebuild(body)
             elif path == "/api/config":
                 self.handle_config(body)
-            elif path == "/api/sonic":
-                self.handle_sonic(body)
             else:
                 self.send_json({"error": "没有这个地址"}, 404)
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
             self.send_json({"error": str(exc)}, 500)
-
-    def _sonic_snapshot(self, qs: dict) -> dict:
-        return sonic.snapshot()
 
     def handle_rebuild(self, body: dict) -> None:
         target = body.get("target") or "nebula"
@@ -675,20 +683,6 @@ class Handler(BaseHTTPRequestHandler):
             message += "端口、地址或 Python 要下次启动才生效。"
         message += "改了 REAPER 目录或索引路径后，请重建素材索引。"
         self.send_json({"ok": True, "config": settings.to_dict(), "restart": restart, "message": message})
-
-    def handle_sonic(self, body: dict) -> None:
-        raw_ids = body.get("ids")
-        ids = raw_ids if isinstance(raw_ids, list) else None
-        cluster_id = body.get("cluster_id")
-        try:
-            cluster_id = int(cluster_id) if cluster_id is not None else None
-        except (TypeError, ValueError):
-            self.send_json({"ok": False, "error": "星团编号不对"}, 400)
-            return
-        min_sec = _optional_float(body.get("min_sec"))
-        max_sec = _optional_float(body.get("max_sec"))
-        result = sonic.start(ids, cluster_id, min_sec, max_sec, bool(body.get("limited")))
-        self.send_json(result, 200 if result.get("ok") else 400)
 
     def handle_cluster(self, path: str) -> None:
         try:

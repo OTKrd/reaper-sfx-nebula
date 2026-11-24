@@ -51,7 +51,6 @@ def check(cfg: appconfig.Settings | None = None) -> dict:
         "在页面底部重建素材索引",
         str(cfg.sfx_db),
     )
-    add("听感排列", _has("numpy") and _has("soundfile"), False, _pip(cfg, "numpy soundfile"))
     add(
         "语义检索",
         _has("torch") and _has("sentence_transformers"),
