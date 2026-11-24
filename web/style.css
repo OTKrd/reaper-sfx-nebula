@@ -220,6 +220,33 @@ button.text {
 
 button.text:hover { color: var(--ink); }
 
+.saved { display: flex; flex-direction: column; gap: 4px; }
+.saved-tabs { display: flex; gap: 14px; }
+.saved-tabs button.on { color: var(--ink); font-weight: 650; }
+.saved-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 4px 0 0;
+  max-height: min(150px, 20vh);
+  overflow: auto;
+  font-size: 12px;
+}
+.saved-list li {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 3px 2px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.saved-list li:hover { background: rgba(255, 255, 255, 0.06); }
+.saved-list li.on { background: rgba(255, 255, 255, 0.1); }
+.saved-list li.missing { color: var(--muted); cursor: default; text-decoration: line-through; }
+.saved-list li.empty { color: var(--muted); cursor: default; }
+.saved-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saved-list .when { color: var(--muted); }
+#favorite.on { color: #ffd77a; }
+
 button.rebuild { justify-self: start; }
 
 .setup {

@@ -23,6 +23,7 @@ import appconfig
 import deps
 import layout_build
 import results_layout
+import library
 import semantic
 
 HOST = "127.0.0.1"
@@ -345,6 +346,56 @@ def file_payload(row: sqlite3.Row, cluster_id: int | None = None) -> dict:
         "comment": row["comment"] or "",
         "exists": exists,
         "cluster_id": cluster_id,
+        "favorite": bool(path) and library.is_favorite(path),
+    }
+
+
+def library_payload() -> dict:
+    """收藏和最近插入，按路径换回当前索引里的文件。索引里已经没有的标成 missing。"""
+    favs = library.favorite_paths()
+    recent = library.recent_paths()
+    paths = list(dict.fromkeys(favs + [p for p, _at in recent]))
+    found: dict[str, sqlite3.Row] = {}
+    con = connect_sfx()
+    try:
+        for path in paths:
+            row = con.execute("SELECT id, path, duration, db_name FROM sfx WHERE path = ?", (path,)).fetchone()
+            if row is not None:
+                found[path] = row
+    finally:
+        con.close()
+    clusters: dict[int, int] = {}
+    ids = [row["id"] for row in found.values()]
+    if ids and NEBULA_DB.exists():
+        ncon = connect_nebula()
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for fid, cid in ncon.execute(
+                    f"SELECT file_id, cluster_id FROM cluster_file WHERE file_id IN ({marks})", chunk
+                ):
+                    clusters[fid] = cid
+        finally:
+            ncon.close()
+
+    def item(path: str, **extra) -> dict:
+        row = found.get(path)
+        base = {"path": path, "name": Path(path).name, **extra}
+        if row is None:
+            return {**base, "id": None, "missing": True}
+        return {
+            **base,
+            "id": row["id"],
+            "duration": round(float(row["duration"] or 0), 3),
+            "db": row["db_name"] or "",
+            "cluster_id": clusters.get(row["id"]),
+            "missing": False,
+        }
+
+    return {
+        "favorites": [item(p) for p in favs],
+        "history": [item(p, at=at) for p, at in recent],
     }
 
 
@@ -612,6 +663,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_search(qs)
             elif path.startswith("/api/similar/"):
                 self.handle_similar(path, qs)
+            elif path == "/api/library":
+                self.send_json(library_payload())
             elif path.startswith("/api/audio/"):
                 self.handle_audio(path)
             elif path in ("/", "/index.html"):
@@ -645,6 +698,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_rebuild(body)
             elif path == "/api/config":
                 self.handle_config(body)
+            elif path == "/api/favorite":
+                self.handle_favorite(body)
             else:
                 self.send_json({"error": "没有这个地址"}, 404)
         except Exception as exc:  # noqa: BLE001
@@ -783,7 +838,25 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self.send_json({"error": f"没能插入 REAPER：{exc}"}, 503)
             return
+        try:
+            library.log_insert(row["path"], "new_track" if new_track else "cursor")
+        except sqlite3.Error:
+            log(traceback.format_exc())
         self.send_json({"ok": True, **placed, "name": Path(row["path"]).name})
+
+    def handle_favorite(self, body: dict) -> None:
+        try:
+            file_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            self.send_json({"error": "没有选中文件"}, 400)
+            return
+        row = lookup_file(file_id)
+        if row is None or not row["path"]:
+            self.send_json({"error": "索引里没有这个文件"}, 404)
+            return
+        on = bool(body.get("on"))
+        library.set_favorite(row["path"], on)
+        self.send_json({"ok": True, "id": file_id, "favorite": on})
 
     def handle_reveal(self, body: dict) -> None:
         try:

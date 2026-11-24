@@ -22,6 +22,9 @@ const state = {
   hitClusters: new Map(),
   results: null,
   resultsHidden: false,
+  saved: { favorites: [], history: [] },
+  savedTab: "fav",
+  fromList: false,
   clusterById: new Map(),
   fileCache: new Map(),
   inflight: new Set(),
@@ -796,7 +799,7 @@ function renderSelection() {
   const name = document.getElementById("detail-name");
   const meta = document.getElementById("detail-meta");
   const path = document.getElementById("detail-path");
-  const fileButtons = ["insert", "insert-new", "reveal", "similar"];
+  const fileButtons = ["insert", "insert-new", "reveal", "similar", "favorite"];
   const selected = state.selected;
   if (!selected) {
     kicker.textContent = "未选中";
@@ -804,6 +807,8 @@ function renderSelection() {
     meta.textContent = "";
     path.textContent = "";
     for (const id of fileButtons) document.getElementById(id).disabled = true;
+    renderFavButton();
+    renderSaved();
     syncTransport();
     return;
   }
@@ -820,6 +825,8 @@ function renderSelection() {
     meta.textContent = bits.join(" · ");
     path.textContent = detail ? detail.path : selected.cluster.label;
     for (const id of fileButtons) document.getElementById(id).disabled = false;
+    renderFavButton();
+    renderSaved();
     syncTransport();
     return;
   }
@@ -831,10 +838,13 @@ function renderSelection() {
   meta.textContent = `${fmtNum(selected.cluster.n)} 个文件${range}`;
   path.textContent = selected.cluster.label;
   for (const id of fileButtons) document.getElementById(id).disabled = true;
+  renderFavButton();
+  renderSaved();
   syncTransport();
 }
 
-function selectFile(file, cluster) {
+function selectFile(file, cluster, opts = {}) {
+  state.fromList = Boolean(opts.fromList);
   state.selected = { file, cluster };
   state.detail = null;
   renderSelection();
@@ -848,7 +858,7 @@ function selectFile(file, cluster) {
     })
     .catch(() => setStatus("没有读到文件信息"));
   requestDraw();
-  loadWaveform(file.id, false);
+  loadWaveform(file.id, Boolean(opts.play));
 }
 
 function selectCluster(cluster) {
@@ -1064,6 +1074,16 @@ function seekWave(clientX) {
   paintWave();
 }
 
+// 左右键：只挪播放光标，不开始播放。每次挪总长的 2%，按住 Shift 挪 10%。
+function nudgeCursor(dir, big) {
+  const duration = waveState.duration || player.duration;
+  if (!duration || !player.src) return;
+  const stepSec = duration * (big ? 0.1 : 0.02);
+  player.currentTime = Math.min(duration, Math.max(0, (player.currentTime || 0) + dir * stepSec));
+  setWaveTime();
+  paintWave();
+}
+
 function preview(id) {
   if (waveState.id === id && player.src) {
     if (player.ended) player.currentTime = 0;
@@ -1119,6 +1139,140 @@ async function insert(mode) {
   }
   const part = data.offset > 0 || hasWaveSel() ? `选区 ${fmtDur(data.length)}` : "整个文件";
   setStatus(`已插入${part}到「${data.track}」，从光标处开始`);
+  loadSaved();
+}
+
+// 收藏 / 最近插入
+function loadSaved() {
+  return fetch("/api/library")
+    .then((res) => res.json())
+    .then((data) => {
+      state.saved = { favorites: data.favorites || [], history: data.history || [] };
+      renderSaved();
+    })
+    .catch(() => {});
+}
+
+function savedItems() {
+  return state.savedTab === "fav" ? state.saved.favorites : state.saved.history;
+}
+
+function fmtAgo(at) {
+  const s = Date.now() / 1000 - at;
+  if (s < 60) return "刚刚";
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+
+function renderSaved() {
+  const list = document.getElementById("saved-list");
+  if (!list) return;
+  document.getElementById("tab-fav").textContent = `收藏 ${state.saved.favorites.length || ""}`.trim();
+  document.getElementById("tab-hist").textContent = "最近插入";
+  document.getElementById("tab-fav").classList.toggle("on", state.savedTab === "fav");
+  document.getElementById("tab-hist").classList.toggle("on", state.savedTab === "hist");
+  const selectedId = state.selected && state.selected.file ? state.selected.file.id : null;
+  list.replaceChildren();
+  const items = savedItems();
+  if (!items.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = state.savedTab === "fav" ? "还没有收藏。选中一个文件后点「收藏」或按 F" : "还没有插入过";
+    list.append(li);
+    return;
+  }
+  for (const item of items) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = item.name;
+    const when = document.createElement("span");
+    when.className = "when";
+    if (item.missing) {
+      li.className = "missing";
+      li.title = `当前索引里找不到：${item.path}`;
+    } else {
+      li.title = item.path;
+      if (item.id === selectedId) li.classList.add("on");
+      li.addEventListener("click", () => selectFile(item, clusterInfo(item), { fromList: true }));
+      li.addEventListener("dblclick", () => preview(item.id));
+    }
+    if (state.savedTab === "hist" && item.at) when.textContent = fmtAgo(item.at);
+    else if (item.duration) when.textContent = fmtDur(item.duration);
+    li.append(name, when);
+    list.append(li);
+  }
+}
+
+function renderFavButton() {
+  const button = document.getElementById("favorite");
+  const on = Boolean(state.detail && state.selected && state.selected.file && state.detail.id === state.selected.file.id && state.detail.favorite);
+  button.textContent = on ? "已收藏" : "收藏";
+  button.classList.toggle("on", on);
+}
+
+async function toggleFavorite() {
+  if (!state.selected || !state.selected.file) return;
+  const id = state.selected.file.id;
+  const on = !(state.detail && state.detail.id === id && state.detail.favorite);
+  const res = await fetch("/api/favorite", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, on }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    setStatus(data.error || "收藏失败");
+    return;
+  }
+  if (state.detail && state.detail.id === id) state.detail.favorite = on;
+  setStatus(on ? "已收藏" : "已取消收藏");
+  renderFavButton();
+  loadSaved();
+}
+
+// 键盘上一个 / 下一个：在当前列表里按顺序走
+function browseList() {
+  if (state.fromList) return savedItems().filter((item) => !item.missing);
+  if (resultsActive()) return resultPoints().filter(resultPointVisible);
+  const sel = state.selected;
+  if (!sel || !sel.file) return [];
+  const cluster = state.clusterById.get(sel.cluster && sel.cluster.id);
+  const files = cluster && state.fileCache.get(cluster.id);
+  return files ? files.filter((file) => durationOk(file.duration)) : [];
+}
+
+function centerOn(file) {
+  let wx = null;
+  let wy = null;
+  if (resultsActive() && file.x != null) [wx, wy] = [file.x, file.y];
+  else {
+    const cluster = state.clusterById.get(file.cluster_id != null ? file.cluster_id : state.selected.cluster.id);
+    if (!cluster) return;
+    const files = state.fileCache.get(cluster.id);
+    const own = files && files.find((item) => item.id === file.id);
+    [wx, wy] = own ? starWorld(cluster, own.ord, cluster.n || files.length) : [cluster.x, cluster.y];
+  }
+  const [sx, sy] = worldToScreen(wx, wy);
+  const [w, h] = cssSize();
+  if (sx > viewLeft + 40 && sx < w - 40 && sy > 40 && sy < h - transportH - 40) return;
+  animateCam({ x: wx, y: wy, k: cam.k });
+}
+
+function step(delta) {
+  const list = browseList();
+  if (!list.length) return;
+  const cur = state.selected && state.selected.file ? state.selected.file.id : null;
+  let i = list.findIndex((item) => item.id === cur);
+  i = i < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, i + delta));
+  const next = list[i];
+  if (next.id === cur) return;
+  const fromList = state.fromList;
+  const cluster = fromList || resultsActive() ? clusterInfo(next) : state.selected.cluster;
+  selectFile(next, cluster, { fromList, play: true });
+  if (!fromList) centerOn(next);
+  setStatus(`${i + 1} / ${list.length}`);
 }
 
 function renderLibraries() {
@@ -1346,6 +1500,7 @@ function applyOverview(data) {
   fitBounds(state.bounds, false);
   document.getElementById("overlay").classList.add("hidden");
   watchSemantic();
+  loadSaved();
 }
 
 async function boot() {
@@ -1460,6 +1615,9 @@ player.addEventListener("timeupdate", paintWave);
 document.getElementById("insert").addEventListener("click", () => insert("cursor"));
 document.getElementById("insert-new").addEventListener("click", () => insert("new_track"));
 document.getElementById("similar").addEventListener("click", findSimilar);
+document.getElementById("favorite").addEventListener("click", toggleFavorite);
+document.getElementById("tab-fav").addEventListener("click", () => { state.savedTab = "fav"; renderSaved(); });
+document.getElementById("tab-hist").addEventListener("click", () => { state.savedTab = "hist"; loadSaved(); });
 document.getElementById("reveal").addEventListener("click", async () => {
   if (!state.selected || !state.selected.file) return;
   const res = await fetch("/api/reveal", {
@@ -1505,7 +1663,27 @@ player.addEventListener("ended", () => {
 });
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.target.matches("input")) return;
+  if (ev.target instanceof Element && ev.target.matches("input, textarea")) return;
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+  if (ev.key === "ArrowDown") {
+    ev.preventDefault();
+    step(1);
+    return;
+  }
+  if (ev.key === "ArrowUp") {
+    ev.preventDefault();
+    step(-1);
+    return;
+  }
+  if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    nudgeCursor(ev.key === "ArrowRight" ? 1 : -1, ev.shiftKey);
+    return;
+  }
+  if (ev.key === "f" || ev.key === "F") {
+    toggleFavorite();
+    return;
+  }
   if (ev.code === "Space") {
     ev.preventDefault();
     if (!state.selected || !state.selected.file) return;

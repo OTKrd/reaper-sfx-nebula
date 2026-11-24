@@ -43,6 +43,14 @@
     </div>
     <div id="libs" class="libs"></div>
 
+    <div class="saved">
+      <div class="saved-tabs" role="tablist">
+        <button type="button" id="tab-fav" class="text on">收藏</button>
+        <button type="button" id="tab-hist" class="text">最近插入</button>
+      </div>
+      <ul id="saved-list" class="saved-list"></ul>
+    </div>
+
     <section id="detail" class="detail">
       <p class="detail-kicker" id="detail-kicker">未选中</p>
       <h2 id="detail-name">点一颗星，或点一个星团</h2>
@@ -54,11 +62,12 @@
       <button type="button" id="insert" disabled>插入当前轨道</button>
       <button type="button" id="insert-new" disabled>插入新轨道</button>
       <button type="button" id="reveal" disabled>在资源管理器中显示</button>
+      <button type="button" id="favorite" disabled>收藏</button>
       <button type="button" id="similar" disabled>找相似</button>
       <button type="button" id="fit">回到全图</button>
     </div>
     <p id="status" class="status"></p>
-    <p class="hint">滚轮缩放，拖拽平移。单击选中，双击星团进入。双击星星或按空格试听。底部波形单击定位，拖动框选一段，插入时只插选区；双击波形取消选区。</p>
+    <p class="hint">滚轮缩放，拖拽平移。单击选中，双击星团进入。双击星星或按空格试听。底部波形单击定位，拖动框选一段，插入时只插选区；双击波形取消选区。↑↓ 切换上一个/下一个并试听，←→ 移动播放光标（Shift 走大步），F 收藏。</p>
     <details class="setup">
       <summary>路径、依赖与重建</summary>
       <label>REAPER 目录<input id="cfg-reaper" spellcheck="false"></label>
