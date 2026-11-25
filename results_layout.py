@@ -14,6 +14,7 @@ from pathlib import PureWindowsPath
 
 import numpy as np
 
+import audio_sim
 import semantic
 
 LIMIT = 500
@@ -25,7 +26,7 @@ RADIAL_SLACK = 0.12  # 挤不下时允许沿半径方向偏离的比例
 
 
 def build(ids: list[int], places: dict[int, int], sfx_db, seed_id: int | None = None,
-          cluster_names: dict[int, str] | None = None, query: str = "") -> dict:
+          cluster_names: dict[int, str] | None = None, query: str = "", group_by: str = "name") -> dict:
     ids = [file_id for file_id in ids if file_id in places][:LIMIT]
     if not ids:
         return {"points": [], "groups": [], "radius": 0, "n": 0}
@@ -35,7 +36,10 @@ def build(ids: list[int], places: dict[int, int], sfx_db, seed_id: int | None = 
     if n == 0:
         return {"points": [], "groups": [], "radius": 0, "n": 0}
 
-    vectors = semantic.vectors_for(ids)
+    # 按声音找相似时按声音分组，否则按名字的语义分组
+    vectors = audio_sim.vectors_for(ids) if group_by == "audio" else None
+    if vectors is None:
+        vectors = semantic.vectors_for(ids)
     if vectors is not None:
         assign, centroids = _kmeans(vectors, _group_count(n))
     else:

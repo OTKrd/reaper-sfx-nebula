@@ -1,3 +1,7 @@
 reapy>=0.10.0
 numpy
 sentence-transformers
+# 按声音找相似（可选）
+transformers
+soundfile
+torchaudio

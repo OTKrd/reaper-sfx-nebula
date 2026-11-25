@@ -1,6 +1,7 @@
-"""收藏和插入历史。按文件路径存，重建素材索引后 id 会变，路径不会。"""
+"""收藏、插入历史、搜索历史和保存的搜索。文件按路径存，重建素材索引后 id 会变，路径不会。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -9,6 +10,7 @@ import layout_build
 
 LIB_DB = layout_build.DATA_DIR / "library.sqlite"
 HISTORY_KEEP = 200  # 历史最多留多少条
+SEARCH_KEEP = 30  # 搜索历史最多留多少条
 _lock = threading.Lock()
 
 
@@ -19,6 +21,13 @@ def _connect() -> sqlite3.Connection:
     con.execute(
         "CREATE TABLE IF NOT EXISTS history ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, mode TEXT, at REAL NOT NULL)"
+    )
+    # 搜索：同一组「搜索词 + 筛选条件」只留一条，filters 是 JSON（时长上下限、隐藏的素材库）
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS search_history (key TEXT PRIMARY KEY, query TEXT NOT NULL, filters TEXT, at REAL NOT NULL)"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS saved_search (key TEXT PRIMARY KEY, query TEXT NOT NULL, filters TEXT, added REAL NOT NULL)"
     )
     return con
 
@@ -78,5 +87,90 @@ def recent_paths(limit: int = 60) -> list[tuple[str, float]]:
                 (limit,),
             ).fetchall()
             return [(row[0], row[1]) for row in rows]
+        finally:
+            con.close()
+
+
+def _search_key(query: str, filters: dict) -> tuple[str, str]:
+    clean = {
+        "min_sec": filters.get("min_sec"),
+        "max_sec": filters.get("max_sec"),
+        "hidden": sorted(str(x) for x in (filters.get("hidden") or [])),
+    }
+    text = json.dumps(clean, ensure_ascii=False, sort_keys=True)
+    return f"{query.strip()}\u0001{text}", text
+
+
+def log_search(query: str, filters: dict) -> None:
+    query = query.strip()
+    if not query:
+        return
+    key, text = _search_key(query, filters)
+    with _lock:
+        con = _connect()
+        try:
+            con.execute(
+                "INSERT INTO search_history (key, query, filters, at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET at = excluded.at",
+                (key, query, text, time.time()),
+            )
+            con.execute(
+                "DELETE FROM search_history WHERE key NOT IN (SELECT key FROM search_history ORDER BY at DESC LIMIT ?)",
+                (SEARCH_KEEP,),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+
+def save_search(query: str, filters: dict, on: bool) -> None:
+    query = query.strip()
+    if not query:
+        return
+    key, text = _search_key(query, filters)
+    with _lock:
+        con = _connect()
+        try:
+            if on:
+                con.execute(
+                    "INSERT OR IGNORE INTO saved_search (key, query, filters, added) VALUES (?, ?, ?, ?)",
+                    (key, query, text, time.time()),
+                )
+            else:
+                con.execute("DELETE FROM saved_search WHERE key = ?", (key,))
+            con.commit()
+        finally:
+            con.close()
+
+
+def delete_search_history(query: str, filters: dict) -> None:
+    key, _text = _search_key(query, filters)
+    with _lock:
+        con = _connect()
+        try:
+            con.execute("DELETE FROM search_history WHERE key = ?", (key,))
+            con.commit()
+        finally:
+            con.close()
+
+
+def searches() -> dict:
+    def rows(sql: str) -> list[dict]:
+        out = []
+        for query, text, at in con.execute(sql):
+            try:
+                filters = json.loads(text or "{}")
+            except ValueError:
+                filters = {}
+            out.append({"query": query, "filters": filters, "at": at})
+        return out
+
+    with _lock:
+        con = _connect()
+        try:
+            return {
+                "saved": rows("SELECT query, filters, added FROM saved_search ORDER BY added DESC"),
+                "history": rows("SELECT query, filters, at FROM search_history ORDER BY at DESC"),
+            }
         finally:
             con.close()

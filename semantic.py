@@ -620,6 +620,24 @@ def similar(file_id: int, limit: int = TOP_K) -> list[tuple[int, float]] | None:
     return [(int(ids[i]), round(float(scores[i]), 4)) for i in picked]
 
 
+def scores_for(file_id: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """按名字语义：这个文件和所有文件的相似度，返回 (ids, 相似度)。文件不在索引里时返回 None。"""
+    index = _index
+    if index is None or not status().get("ready"):
+        return None
+    ids = np.asarray(index["ids"])
+    where = np.flatnonzero(ids == int(file_id))
+    if where.size == 0:
+        return None
+    vectors = index["vectors"]
+    query = np.asarray(vectors[int(where[0])], dtype=np.float32)
+    scores = np.empty(len(vectors), dtype=np.float32)
+    step = 65536
+    for start in range(0, len(vectors), step):
+        scores[start:start + step] = vectors[start:start + step].astype(np.float32) @ query
+    return ids, scores
+
+
 def vectors_for(file_ids: list[int]) -> "np.ndarray | None":
     """取一批文件的语义向量（float32），顺序同 file_ids。索引没就绪或有文件不在索引里时返回 None。"""
     index = _index

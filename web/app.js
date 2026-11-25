@@ -843,6 +843,7 @@ function exitSearch() {
   if (!wasResults && state.bounds) fitBounds(state.bounds, true);
   state.similarLabel = "";
   updateResultsToggle();
+  updateSaveButton();
 }
 
 function updateResultsToggle() {
@@ -1876,7 +1877,148 @@ function visibleDbParams(params) {
   }
 }
 
+// 搜索历史和保存的搜索：搜索词 + 时长上下限 + 没勾选的素材库，存在服务端 library.sqlite 里
+let searchStore = { saved: [], history: [] };
+let searchLogTimer = 0;
+
+function currentFilters() {
+  return {
+    min_sec: state.minDur,
+    max_sec: state.maxDur,
+    hidden: [...state.hidden].sort(),
+  };
+}
+
+function filterKey(query, filters) {
+  return JSON.stringify([
+    query.trim(),
+    filters.min_sec ?? null,
+    filters.max_sec ?? null,
+    [...(filters.hidden || [])].map(String).sort(),
+  ]);
+}
+
+function isSavedSearch(query, filters) {
+  const key = filterKey(query, filters);
+  return searchStore.saved.some((item) => filterKey(item.query, item.filters) === key);
+}
+
+function filterTag(filters) {
+  const parts = [];
+  const min = filters.min_sec;
+  const max = filters.max_sec;
+  if (min != null && max != null) parts.push(`${min}–${max}秒`);
+  else if (min != null) parts.push(`≥${min}秒`);
+  else if (max != null) parts.push(`≤${max}秒`);
+  const hidden = (filters.hidden || []).length;
+  if (hidden) parts.push(`隐藏${hidden}库`);
+  return parts.join(" ");
+}
+
+async function postSearches(action, query, filters) {
+  try {
+    const res = await fetch("/api/searches", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, query, filters }),
+    });
+    const data = await res.json();
+    if (!data.error) {
+      searchStore = data;
+      renderSearchChips();
+    }
+  } catch (_err) {
+    // 服务没响应时不影响搜索本身
+  }
+}
+
+function loadSearches() {
+  fetch("/api/searches")
+    .then((res) => res.json())
+    .then((data) => {
+      if (data.error) return;
+      searchStore = data;
+      renderSearchChips();
+    })
+    .catch(() => {});
+}
+
+function updateSaveButton() {
+  const btn = document.getElementById("save-search");
+  const q = state.query.trim();
+  btn.hidden = !q;
+  const on = q && isSavedSearch(q, currentFilters());
+  btn.classList.toggle("on", Boolean(on));
+  btn.textContent = on ? "★" : "☆";
+  btn.title = on ? "取消保存这次搜索" : "保存这次搜索（连同时长和素材库勾选）";
+}
+
+function renderSearchChips() {
+  const box = document.getElementById("search-chips");
+  box.replaceChildren();
+  const savedKeys = new Set(searchStore.saved.map((item) => filterKey(item.query, item.filters)));
+  const items = [
+    ...searchStore.saved.map((item) => ({ ...item, saved: true })),
+    ...searchStore.history
+      .filter((item) => !savedKeys.has(filterKey(item.query, item.filters)))
+      .slice(0, 8)
+      .map((item) => ({ ...item, saved: false })),
+  ];
+  for (const item of items) {
+    const chip = document.createElement("span");
+    chip.className = item.saved ? "qchip saved" : "qchip";
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "go";
+    go.textContent = item.query;
+    const tag = filterTag(item.filters || {});
+    if (tag) {
+      const t = document.createElement("span");
+      t.className = "tag";
+      t.textContent = tag;
+      go.append(t);
+    }
+    go.title = item.saved ? "保存的搜索，点击再搜一次" : "最近搜过，点击再搜一次";
+    go.addEventListener("click", () => applySearch(item));
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "x";
+    x.textContent = "×";
+    x.title = item.saved ? "取消保存" : "从搜索历史删掉";
+    x.addEventListener("click", () => postSearches(item.saved ? "unsave" : "forget", item.query, item.filters || {}));
+    chip.append(go, x);
+    box.append(chip);
+  }
+  updateSaveButton();
+}
+
+function applySearch(item) {
+  const filters = item.filters || {};
+  state.minDur = filters.min_sec ?? null;
+  state.maxDur = filters.max_sec ?? null;
+  document.getElementById("min-sec").value = state.minDur == null ? "" : String(state.minDur);
+  document.getElementById("max-sec").value = state.maxDur == null ? "" : String(state.maxDur);
+  const known = new Set(state.libraries.map((lib) => lib.name));
+  state.hidden = new Set((filters.hidden || []).filter((name) => known.has(name)));
+  renderLibraries();
+  const input = document.getElementById("q");
+  input.value = item.query;
+  state.query = item.query;
+  clearTimeout(searchTimer);
+  runSearch();
+}
+
+// 停下来 1.5 秒才记进历史，打字过程中的半截词不记
+function scheduleSearchLog(query) {
+  clearTimeout(searchLogTimer);
+  const filters = currentFilters();
+  searchLogTimer = setTimeout(() => {
+    if (state.query.trim() === query) postSearches("log", query, filters);
+  }, 1500);
+}
+
 async function runSearch() {
+  updateSaveButton();
   const q = state.query.trim();
   const seq = ++searchSeq;
   if (!q) {
@@ -1897,6 +2039,7 @@ async function runSearch() {
   const data = await res.json();
   if (seq !== searchSeq) return;
   applyHits(data, "");
+  if (!data.error && data.total > 0) scheduleSearchLog(q);
 }
 
 function applyHits(data, label) {
@@ -1951,6 +2094,44 @@ function scheduleSearch() {
   searchTimer = setTimeout(runSearch, 260);
 }
 
+// 找相似时声音占多少（0–100）：0 只看名字，100 只看声音，中间按比例加总。记在 localStorage 里
+const simPrefs = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem("nebula.simBy") || "{}");
+    const weight = Number(saved.weight);
+    return { weight: Number.isFinite(weight) ? Math.min(100, Math.max(0, weight)) : 50 };
+  } catch (_err) {
+    return { weight: 50 };
+  }
+})();
+
+function simUses() {
+  return { name: simPrefs.weight < 100, audio: simPrefs.weight > 0 };
+}
+
+function syncSimControls() {
+  const w = simPrefs.weight;
+  document.getElementById("sim-weight").value = String(w);
+  document.getElementById("sim-weight-text").textContent =
+    w === 0 ? "只看名字" : w === 100 ? "只看声音" : `名字 ${100 - w}% · 声音 ${w}%`;
+}
+
+function saveSimPrefs() {
+  try {
+    localStorage.setItem("nebula.simBy", JSON.stringify(simPrefs));
+  } catch (_err) {
+    // 存不下来只是下次要重新选
+  }
+  syncSimControls();
+}
+
+function simLabel(file) {
+  const uses = simUses();
+  if (uses.name && uses.audio) return `和「${file.name}」相似（名字+声音）`;
+  if (uses.audio) return `和「${file.name}」听起来像`;
+  return `和「${file.name}」相似`;
+}
+
 async function findSimilar() {
   if (!state.selected || !state.selected.file) return;
   const file = state.selected.file;
@@ -1958,16 +2139,22 @@ async function findSimilar() {
   const params = new URLSearchParams();
   if (state.minDur != null) params.set("min_sec", String(state.minDur));
   if (state.maxDur != null) params.set("max_sec", String(state.maxDur));
+  const uses = simUses();
+  const by = [uses.name ? "name" : "", uses.audio ? "audio" : ""].filter(Boolean);
+  params.set("by", by.join(","));
+  params.set("audio_weight", String(simPrefs.weight / 100));
   visibleDbParams(params);
-  setStatus("正在找相似…");
+  setStatus(uses.audio ? "正在按声音找相似…（第一次可能要几秒加载模型）" : "正在找相似…");
   const res = await fetch(`/api/similar/${file.id}?${params}`);
   const data = await res.json();
   if (seq !== searchSeq) return;
   const input = document.getElementById("q");
   input.value = "";
   state.query = "";
+  updateSaveButton();
   setStatus("");
-  applyHits(data, `和「${file.name}」相似`);
+  applyHits(data, simLabel(file));
+  if (data.semantic_message && !data.error) setStatus(data.semantic_message);
 }
 
 function readDuration() {
@@ -2127,6 +2314,12 @@ async function boot() {
 }
 
 document.getElementById("q").addEventListener("input", scheduleSearch);
+document.getElementById("save-search").addEventListener("click", () => {
+  const q = state.query.trim();
+  if (!q) return;
+  postSearches(isSavedSearch(q, currentFilters()) ? "unsave" : "save", q, currentFilters());
+});
+loadSearches();
 document.getElementById("min-sec").addEventListener("change", readDuration);
 document.getElementById("max-sec").addEventListener("change", readDuration);
 document.getElementById("all-on").addEventListener("click", () => {
@@ -2212,6 +2405,68 @@ player.addEventListener("timeupdate", paintWave);
 document.getElementById("insert").addEventListener("click", () => insert("cursor"));
 document.getElementById("insert-new").addEventListener("click", () => insert("new_track"));
 document.getElementById("similar").addEventListener("click", findSimilar);
+document.getElementById("sim-weight").addEventListener("input", (event) => {
+  simPrefs.weight = Number(event.currentTarget.value);
+  saveSimPrefs();
+});
+syncSimControls();
+
+// 声音向量的后台计算进度
+let audioRunning = false;
+function fmtEta(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const h = Math.floor(sec / 3600);
+  const m = Math.round((sec % 3600) / 60);
+  return h ? `约 ${h} 小时 ${m} 分` : `约 ${m} 分`;
+}
+
+function renderAudio(info) {
+  if (!info) return;
+  audioRunning = Boolean(info.running);
+  const line = document.getElementById("audio-line");
+  const btn = document.getElementById("audio-toggle");
+  const done = info.done || 0;
+  const total = info.total || 0;
+  const pct = total ? Math.floor((done / total) * 1000) / 10 : 0;
+  let text = `声音向量：已算 ${fmtNum(done)}/${fmtNum(total)}（${pct}%）`;
+  if (info.running) {
+    if (info.phase === "model") text += " · 正在加载模型";
+    else if (info.eta_s) text += ` · 还要${fmtEta(info.eta_s)}`;
+  } else if (info.phase === "error") {
+    text += ` · ${info.message}`;
+  } else if (total && done >= total) {
+    text = `声音向量：已全部算完（${fmtNum(done)} 个）`;
+  }
+  if (info.failed) text += ` · ${fmtNum(info.failed)} 个读不了`;
+  line.textContent = text;
+  btn.textContent = info.running ? "暂停计算" : (done ? "继续计算声音向量" : "开始计算声音向量");
+  btn.hidden = !info.running && total > 0 && done >= total;
+}
+
+function watchAudio() {
+  fetch("/api/status")
+    .then((res) => res.json())
+    .then((data) => {
+      renderAudio(data.audio);
+      setTimeout(watchAudio, audioRunning ? 5000 : 30000);
+    })
+    .catch(() => setTimeout(watchAudio, 10000));
+}
+
+document.getElementById("audio-toggle").addEventListener("click", async () => {
+  const res = await fetch("/api/audio", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: audioRunning ? "stop" : "start" }),
+  });
+  const data = await res.json();
+  if (data.error) setStatus(data.error);
+  else if (!audioRunning) setStatus("声音向量开始在后台计算，关掉星云也会接着算；可以随时暂停");
+  else setStatus("暂停中，当前这一批算完就停");
+  if (data.audio) renderAudio({ ...data.audio, running: !audioRunning && !data.error });
+  setTimeout(watchAudio, 3000);
+});
+watchAudio();
 document.getElementById("favorite").addEventListener("click", toggleFavorite);
 document.getElementById("tab-fav").addEventListener("click", () => { state.savedTab = "fav"; renderSaved(); });
 document.getElementById("tab-hist").addEventListener("click", () => { state.savedTab = "hist"; loadSaved(); });

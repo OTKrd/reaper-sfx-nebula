@@ -122,9 +122,10 @@ h1 {
   color: var(--ink);
 }
 
+.search { position: relative; display: block; }
 .search input {
   width: 100%;
-  padding: 10px 12px;
+  padding: 10px 38px 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.04);
@@ -590,3 +591,68 @@ body.panel-collapsed .transport { left: 14px; }
   font-size: 12px;
 }
 
+
+.save-search {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 16px;
+  cursor: pointer;
+}
+.save-search:hover { color: var(--ink); background: rgba(255, 255, 255, 0.06); }
+.save-search.on { color: #ffd479; }
+.save-search[hidden] { display: none; }
+
+.search-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.search-chips:empty { display: none; }
+.qchip {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  overflow: hidden;
+}
+.qchip.saved { border-color: rgba(255, 212, 121, 0.45); }
+.qchip button {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  padding: 3px 4px 3px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+.qchip.saved button.go::before { content: "★ "; color: #ffd479; }
+.qchip button.go:hover { color: #fff; }
+.qchip .tag { color: var(--muted); margin-left: 4px; }
+.qchip button.x { padding: 3px 8px 3px 4px; color: var(--muted); }
+.qchip button.x:hover { color: var(--ink); }
+
+.sim-by {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.sim-by input[type="range"] { width: 110px; margin: 0; }
+.sim-end { color: var(--ink); }
+.sim-weight-text { min-width: 7em; }
+
+.audio-build { margin-top: 10px; display: grid; gap: 4px; }
+.audio-build button { justify-self: start; margin-top: 0; }

@@ -57,6 +57,12 @@ def check(cfg: appconfig.Settings | None = None) -> dict:
         False,
         _pip(cfg, "sentence-transformers"),
     )
+    add(
+        "按声音找相似",
+        _has("torch") and _has("transformers") and _has("soundfile") and _has("torchaudio"),
+        False,
+        _pip(cfg, "transformers soundfile torchaudio"),
+    )
     add("插入 REAPER", _has("reapy"), False, _pip(cfg, "reapy"))
     missing = [item["name"] for item in items if not item["ok"]]
     return {"items": items, "missing": missing}

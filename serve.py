@@ -19,7 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+import numpy as np
+
 import appconfig
+import audio_sim
 import deps
 import layout_build
 import results_layout
@@ -89,6 +92,7 @@ def snapshot_status() -> dict:
     with status_lock:
         current = dict(status)
     current["semantic"] = semantic.status()
+    current["audio"] = audio_sim.status()
     current["deps"] = deps.check()
     current["config"] = appconfig.get().to_dict()
     return current
@@ -509,7 +513,7 @@ def search_files(text: str, dbs: list[str], min_sec: float | None, max_sec: floa
 
 
 def hits_payload(ids: list[int], total: int, semantic_message: str = "", seed_id: int | None = None,
-                 query: str = "") -> dict:
+                 query: str = "", group_by: str = "name") -> dict:
     """把一串文件编号换成前端要的形状：保留在星图上的文件，每个星团命中多少，以及结果视图的排布。"""
     places: dict[int, int] = {}
     cluster_names: dict[int, str] = {}
@@ -544,7 +548,8 @@ def hits_payload(ids: list[int], total: int, semantic_message: str = "", seed_id
         if len(kept) < 8000:
             kept.append(file_id)
     try:
-        view = results_layout.build(kept, places, SFX_DB, seed_id=seed_id, cluster_names=cluster_names, query=query)
+        view = results_layout.build(kept, places, SFX_DB, seed_id=seed_id, cluster_names=cluster_names, query=query,
+                                    group_by=group_by)
     except Exception:  # noqa: BLE001 - 结果视图排布失败时前端退回原来的高亮
         log(traceback.format_exc())
         view = None
@@ -558,17 +563,75 @@ def hits_payload(ids: list[int], total: int, semantic_message: str = "", seed_id
     }
 
 
-def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: float | None) -> dict:
-    if not semantic.status().get("ready"):
-        return {"total": 0, "returned": 0, "ids": [], "clusters": [],
-                "error": semantic.status().get("message") or "语义索引还没就绪"}
-    hits = semantic.similar(file_id, limit=results_layout.LIMIT)
-    if hits is None:
-        return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "语义索引里没有这个文件"}
-    ids = _filter_ids([item for item, _score in hits], dbs, min_sec, max_sec)
+def _standardize(scores: np.ndarray) -> np.ndarray:
+    """两种相似度的分布差很多（名字的普遍在 0.8 以上，声音的分得开），先各自换成标准分再加权。"""
+    std = float(scores.std())
+    return (scores - float(scores.mean())) / (std if std > 1e-6 else 1.0)
+
+
+def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: float | None,
+                  use_name: bool = True, use_audio: bool = False, audio_weight: float = 0.5) -> dict:
+    empty = {"total": 0, "returned": 0, "ids": [], "clusters": []}
+    if not use_name and not use_audio:
+        use_name = True
+    name = None
+    if use_name:
+        if not semantic.status().get("ready"):
+            return {**empty, "error": semantic.status().get("message") or "语义索引还没就绪"}
+        name = semantic.scores_for(file_id)
+        if name is None:
+            return {**empty, "error": "语义索引里没有这个文件"}
+    audio = None
+    if use_audio:
+        row = lookup_file(file_id)
+        try:
+            audio = audio_sim.scores_for(file_id, row["path"] if row is not None else "")
+        except Exception as exc:  # noqa: BLE001 - 声音模型加载失败等
+            log(traceback.format_exc())
+            return {**empty, "error": f"按声音找相似失败：{exc}"}
+        if audio is None:
+            info = audio_sim.status()
+            if not info["done"]:
+                return {**empty, "error": "声音向量还没开始算，在侧栏底部「路径、依赖与重建」里点开始计算"}
+            return {**empty, "error": "这个文件读不了，没法按声音找相似"}
+
+    if name is not None and audio is not None:
+        # 只在两边都有的文件里比；声音向量没算完时，没算到的文件不参与
+        name_ids, name_scores = name
+        audio_ids, audio_scores = audio
+        pos = {int(fid): i for i, fid in enumerate(name_ids.tolist())}
+        keep = np.asarray([pos.get(int(fid), -1) for fid in audio_ids.tolist()], dtype=np.int64)
+        ok = keep >= 0
+        ids_all = audio_ids[ok]
+        w = min(1.0, max(0.0, audio_weight))
+        scores = w * _standardize(audio_scores[ok]) + (1 - w) * _standardize(name_scores[keep[ok]])
+        how = f"按名字和声音（声音占 {round(w * 100)}%）"
+    elif audio is not None:
+        ids_all, scores = audio
+        how = "按声音"
+    else:
+        ids_all, scores = name
+        how = "按名字"
+    scores = np.asarray(scores, dtype=np.float32).copy()
+    scores[ids_all == int(file_id)] = -np.inf
+    # 多取一些，按素材库和时长筛完再截到结果视图的上限
+    want = min(len(scores), results_layout.LIMIT * 6)
+    if want <= 0:
+        return {**empty, "error": "没有找到相似的素材"}
+    picked = np.argpartition(scores, -want)[-want:]
+    picked = picked[np.argsort(scores[picked])[::-1]]
+    picked = picked[np.isfinite(scores[picked])]
+    ids = _filter_ids([int(ids_all[i]) for i in picked], dbs, min_sec, max_sec)[:results_layout.LIMIT]
     if not ids:
-        return {"total": 0, "returned": 0, "ids": [], "clusters": [], "error": "没有找到相似的素材"}
-    return hits_payload(ids, len(ids), f"按语义找相似，前 {len(ids)} 条", seed_id=file_id)
+        return {**empty, "error": "没有找到相似的素材"}
+    message = f"{how}找相似，前 {len(ids)} 条"
+    if audio is not None:
+        info = audio_sim.status()
+        if info["total"] and info["done"] < info["total"]:
+            message += f"（声音向量已算 {info['done']:,}/{info['total']:,}，只在算好的里面找）"
+    payload = hits_payload(ids, len(ids), message, seed_id=file_id,
+                           group_by="audio" if audio is not None and name is None else "name")
+    return payload
 
 
 def insert_into_reaper(path: str, new_track: bool, fallback_length: float,
@@ -669,6 +732,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_similar(path, qs)
             elif path == "/api/library":
                 self.send_json(library_payload())
+            elif path == "/api/searches":
+                self.send_json(library.searches())
             elif path.startswith("/api/audio/"):
                 self.handle_audio(path)
             elif path in ("/", "/index.html"):
@@ -708,11 +773,50 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_favorite(body)
             elif path == "/api/insert_log":
                 self.handle_insert_log(body)
+            elif path == "/api/searches":
+                self.handle_searches(body)
+            elif path == "/api/audio":
+                self.handle_audio_build(body)
             else:
                 self.send_json({"error": "没有这个地址"}, 404)
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
             self.send_json({"error": str(exc)}, 500)
+
+    def handle_audio_build(self, body: dict) -> None:
+        """声音向量的后台计算：action = start | stop"""
+        action = body.get("action")
+        if action == "start":
+            ready = any(item["name"] == "按声音找相似" and item["ok"] for item in deps.check()["items"])
+            if not ready:
+                self.send_json({"ok": False, "error": "还没装按声音找相似要的依赖，见侧栏底部的依赖检查"}, 400)
+                return
+            started = audio_sim.start_build()
+            self.send_json({"ok": True, "started": started, "audio": audio_sim.status()})
+        elif action == "stop":
+            audio_sim.stop_build()
+            self.send_json({"ok": True, "audio": audio_sim.status()})
+        else:
+            self.send_json({"ok": False, "error": "不认识的操作"}, 400)
+
+    def handle_searches(self, body: dict) -> None:
+        """搜索历史和保存的搜索。action: log | save | unsave | forget"""
+        query = str(body.get("query") or "").strip()[:200]
+        filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+        action = body.get("action")
+        if not query:
+            self.send_json({"error": "搜索词是空的"}, 400)
+            return
+        if action == "log":
+            library.log_search(query, filters)
+        elif action in ("save", "unsave"):
+            library.save_search(query, filters, action == "save")
+        elif action == "forget":
+            library.delete_search_history(query, filters)
+        else:
+            self.send_json({"error": "不认识的操作"}, 400)
+            return
+        self.send_json(library.searches())
 
     def handle_rebuild(self, body: dict) -> None:
         target = body.get("target") or "nebula"
@@ -807,7 +911,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "文件编号不对"}, 400)
             return
         dbs = qs.get("db") or []
-        self.send_json(similar_files(file_id, dbs, _float_arg(qs, "min_sec"), _float_arg(qs, "max_sec")))
+        by = set((qs.get("by") or ["name"])[0].split(","))
+        weight = _float_arg(qs, "audio_weight")
+        self.send_json(similar_files(
+            file_id, dbs, _float_arg(qs, "min_sec"), _float_arg(qs, "max_sec"),
+            use_name="name" in by, use_audio="audio" in by,
+            audio_weight=0.5 if weight is None else weight,
+        ))
 
     def handle_audio(self, path: str) -> None:
         try:
@@ -1085,6 +1195,10 @@ def main() -> None:
     else:
         start_build(force=False)
         semantic.ensure_async()
+    try:
+        audio_sim.resume_if_interrupted()
+    except Exception:  # noqa: BLE001 - 声音向量是可选功能，起不来不影响星云
+        log(traceback.format_exc())
     url = f"http://{host}:{port}/"
     log(f"音效星云：{url}")
     write_ready_file(url)

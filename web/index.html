@@ -21,7 +21,9 @@
 
     <label class="search">
       <input id="q" type="search" placeholder="中文或英文，例如 脚步、金属摩擦" autocomplete="off">
+      <button type="button" id="save-search" class="save-search" title="保存这次搜索（连同时长和素材库勾选）" hidden>☆</button>
     </label>
+    <div id="search-chips" class="search-chips"></div>
     <p id="search-meta" class="meta"></p>
     <div id="results-bar" class="results-bar" hidden>
       <button type="button" id="results-toggle" hidden>在星图里看</button>
@@ -68,6 +70,10 @@
         <button type="button" id="rebuild">重建星图</button>
         <button type="button" id="rebuild-semantic">重建语义索引</button>
       </div>
+      <div class="audio-build">
+        <p id="audio-line" class="meta">声音向量：读取中…</p>
+        <button type="button" id="audio-toggle">开始计算声音向量</button>
+      </div>
     </details>
   </aside>
   <button type="button" id="panel-toggle" class="panel-toggle" aria-label="收起侧栏" title="收起侧栏">‹</button>
@@ -93,6 +99,13 @@
               <button type="button" id="favorite" disabled>收藏</button>
               <button type="button" id="similar" disabled>找相似</button>
               <button type="button" id="fit">回到全图</button>
+            </div>
+            <div class="sim-by" title="找相似时名字和声音各占多少。拉到最左只看名字，拉到最右只看声音">
+              <span>找相似</span>
+              <span class="sim-end">名字</span>
+              <input type="range" id="sim-weight" min="0" max="100" step="10" value="50">
+              <span class="sim-end">声音</span>
+              <span id="sim-weight-text" class="sim-weight-text"></span>
             </div>
             <p id="status" class="status"></p>
       </div>
