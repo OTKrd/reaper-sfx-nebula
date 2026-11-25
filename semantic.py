@@ -21,16 +21,37 @@ import appconfig
 import layout_build
 
 SFX_DB = layout_build.SFX_DB
-DATA_DIR = layout_build.DATA_DIR / "semantic"
-META_PATH = DATA_DIR / "meta.json"
-VECTOR_PATH = DATA_DIR / "vectors.npy"
-ID_PATH = DATA_DIR / "ids.npy"
-KEY_PATH = DATA_DIR / "keys.npy"
+
+
+def _model_dir(name: str) -> Path:
+    """每个模型一份向量目录，换模型时可以先在后台建好新的，旧的照常用。"""
+    return layout_build.DATA_DIR / ("semantic_" + name.split("/")[-1])
+
+
+def _use_model_dir() -> None:
+    global DATA_DIR, META_PATH, VECTOR_PATH, ID_PATH, KEY_PATH, LOCK_PATH
+    DATA_DIR = _model_dir(appconfig.get().semantic_model)
+    META_PATH = DATA_DIR / "meta.json"
+    VECTOR_PATH = DATA_DIR / "vectors.npy"
+    ID_PATH = DATA_DIR / "ids.npy"
+    KEY_PATH = DATA_DIR / "keys.npy"
+    LOCK_PATH = DATA_DIR / "build.lock"
+
+
+_use_model_dir()
+LOCK_STALE = 180  # 秒；建索引的进程每算一批就刷新一次锁
 TEXT_VERSION = "2"
-DIM = 384
+# 每个模型的查询/文本前缀、向量维度和相似度门槛。门槛按 2 万个抽样文件和 36 个中文查询定：
+# 只留和第一名差 window 以内、且不低于 min_score 的结果。
+PROFILES = {
+    "ibm-granite/granite-embedding-311m-multilingual-r2": {
+        "query": "", "passage": "", "dim": 768, "min_score": 0.82, "window": 0.05,
+    },
+}
+DEFAULT_PROFILE = {"query": "", "passage": "", "dim": None, "min_score": 0.82, "window": 0.05}
+MAX_SEQ = 128  # 文件名文本最多 220 个字符，截到 128 个词元足够
 BATCH = 64
 TOP_K = 200
-MIN_SCORE = 0.82
 # 旧索引没有存文本指纹时，抽样核对旧向量还对不对得上现在的素材。每隔多少行抽一条。
 MIGRATE_STRIDE = 25
 MIGRATE_MIN_COS = 0.995
@@ -119,12 +140,21 @@ def searchable_text(path: str, album: str | None) -> str:
     return text[:220] or pure.stem[:220]
 
 
+def _profile() -> dict:
+    return PROFILES.get(appconfig.get().semantic_model, DEFAULT_PROFILE)
+
+
+def _dim() -> int:
+    dim = _profile()["dim"]
+    return int(dim) if dim else int(_get_model().get_sentence_embedding_dimension())
+
+
 def passage(text: str) -> str:
-    return "passage: " + text
+    return _profile()["passage"] + text
 
 
 def query_text(text: str) -> str:
-    return "query: " + text.strip()
+    return _profile()["query"] + text.strip()
 
 
 def _active_paths() -> tuple[Path, Path]:
@@ -176,7 +206,7 @@ def cache_valid() -> bool:
     return (
         meta.get("model") == appconfig.get().semantic_model
         and meta.get("text_version") == TEXT_VERSION
-        and meta.get("dim") == DIM
+        and meta.get("dim") == _dim()
         and int(meta.get("source_mtime_ns") or 0) == _source_mtime()
         and int(meta.get("count") or 0) > 0
     )
@@ -190,6 +220,7 @@ def ensure_async(force: bool = False) -> None:
             return
         _job += 1
         job = _job
+        _use_model_dir()
     if not force and cache_valid():
         try:
             _load_index()
@@ -209,6 +240,24 @@ def _set_job(job: int, **kwargs) -> bool:
         return True
 
 
+def _local_model_dir(name: str) -> Path:
+    """模型放在项目的 models\\ 里，整个文件夹带走就不用重新下载。"""
+    return appconfig.ROOT / "models" / name.replace("/", "--")
+
+
+def _save_local(model, target: Path) -> None:
+    tmp = target.with_name(target.name + ".saving")
+    try:
+        if tmp.exists():
+            import shutil
+
+            shutil.rmtree(tmp)
+        model.save(str(tmp))
+        os.replace(tmp, target)
+    except Exception as exc:  # noqa: BLE001 - 存不下来也不影响这次使用
+        print(f"[semantic] 模型没能存到项目目录：{exc}", flush=True)
+
+
 def _get_model():
     global _model, _loaded_model
     name = appconfig.get().semantic_model
@@ -219,12 +268,23 @@ def _get_model():
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
     if _model is not None and _loaded_model == name:
         return _model
-    _set(phase="model", message="正在加载多语言模型，首次会下载…", progress=0.02)
+    local = _local_model_dir(name)
+    have_local = (local / "modules.json").is_file()
+    _set(
+        phase="model",
+        message="正在加载多语言模型…" if have_local else "正在加载多语言模型，首次会下载…",
+        progress=0.02,
+    )
     import torch
     from sentence_transformers import SentenceTransformer
 
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
-    _model = SentenceTransformer(name, device="cpu")
+    if have_local:
+        _model = SentenceTransformer(str(local), device="cpu")
+    else:
+        _model = SentenceTransformer(name, device="cpu")
+        _save_local(_model, local)
+    _model.max_seq_length = min(MAX_SEQ, _model.max_seq_length or MAX_SEQ)
     _loaded_model = name
     return _model
 
@@ -263,7 +323,7 @@ def _reuse_old(vectors, keys, ids, texts) -> "np.ndarray":
     if (
         meta.get("model") != appconfig.get().semantic_model
         or meta.get("text_version") != TEXT_VERSION
-        or meta.get("dim") != DIM
+        or meta.get("dim") != _dim()
     ):
         return filled
     old_vectors_path, old_ids_path = _active_paths()
@@ -272,7 +332,7 @@ def _reuse_old(vectors, keys, ids, texts) -> "np.ndarray":
         return filled
     try:
         old_vectors = np.load(old_vectors_path, mmap_mode="r")
-        if old_vectors.shape[1:] != (DIM,):
+        if old_vectors.shape[1:] != (_dim(),):
             return filled
         if meta.get("keys") and old_keys_path.is_file():
             old_keys = np.load(old_keys_path)
@@ -317,7 +377,7 @@ def _verify_by_sample(vectors, filled, src, old_vectors, texts):
     if not samples:
         return src
     _set(phase="encode", message=f"正在核对旧的语义索引（抽样 {len(samples):,} 条）…")
-    fresh = np.empty((len(samples), DIM), dtype=np.float32)
+    fresh = np.empty((len(samples), _dim()), dtype=np.float32)
     for start in range(0, len(samples), BATCH * 8):
         chunk = samples[start:start + BATCH * 8]
         fresh[start:start + len(chunk)] = _encode([texts[i] for i in chunk])
@@ -348,7 +408,68 @@ def _cleanup_stale(keep: set[str]) -> None:
             pass
 
 
+def _take_lock() -> bool:
+    """同一时间只让一个进程建语义索引（比如后台单独在建，这时又打开了星云）。"""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - LOCK_PATH.stat().st_mtime < LOCK_STALE:
+                    return False
+                LOCK_PATH.unlink()
+            except OSError:
+                pass
+    return False
+
+
+def _touch_lock() -> None:
+    try:
+        os.utime(LOCK_PATH)
+    except OSError:
+        pass
+
+
+def _drop_lock() -> None:
+    try:
+        LOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _wait_other(job: int) -> None:
+    """别的进程在建时，等它建完再读结果。"""
+    while _job == job:
+        if cache_valid():
+            try:
+                _load_index()
+                _set_job(job, ready=True, phase="ready", progress=1, message="语义检索已就绪",
+                         error=None, count=int(_index["count"]))
+            except Exception as exc:  # noqa: BLE001
+                _set_job(job, ready=False, phase="error", message="语义索引读取失败", error=str(exc))
+            return
+        if not LOCK_PATH.exists() or time.time() - LOCK_PATH.stat().st_mtime >= LOCK_STALE:
+            _build(job)
+            return
+        _set_job(job, ready=False, phase="encode", message="另一个进程正在建语义索引，建完自动可用")
+        time.sleep(10)
+
+
 def _build(job: int) -> None:
+    if not _take_lock():
+        _wait_other(job)
+        return
+    try:
+        _build_locked(job)
+    finally:
+        _drop_lock()
+
+
+def _build_locked(job: int) -> None:
     def report(**kwargs) -> bool:
         return _set_job(job, **kwargs)
 
@@ -369,13 +490,14 @@ def _build(job: int) -> None:
         ids = np.asarray([row[0] for row in rows], dtype=np.int32)
         keys = np.asarray([_text_key(text) for text in texts], dtype=np.int64)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        dim = _dim()
         vector_tmp = DATA_DIR / "vectors.build.npy"
         id_tmp = DATA_DIR / "ids.build.npy"
         key_tmp = DATA_DIR / "keys.build.npy"
         for tmp in (vector_tmp, id_tmp, key_tmp):
             if tmp.exists():
                 tmp.unlink()
-        vectors = np.lib.format.open_memmap(vector_tmp, mode="w+", dtype=np.float16, shape=(total, DIM))
+        vectors = np.lib.format.open_memmap(vector_tmp, mode="w+", dtype=np.float16, shape=(total, dim))
         if not report(phase="read", message="正在对比旧的语义索引…", progress=0.06):
             del vectors
             return
@@ -393,10 +515,11 @@ def _build(job: int) -> None:
                 return
             chunk = todo[done:done + BATCH * 8]
             embedded = _encode([texts[i] for i in chunk])
-            if embedded.shape[1] != DIM:
-                raise RuntimeError(f"向量维度是 {embedded.shape[1]}，不是 {DIM}")
+            if embedded.shape[1] != dim:
+                raise RuntimeError(f"向量维度是 {embedded.shape[1]}，不是 {dim}")
             vectors[chunk] = embedded.astype(np.float16)
             done += len(chunk)
+            _touch_lock()
             report(
                 phase="encode",
                 progress=0.08 + 0.9 * done / need,
@@ -414,7 +537,7 @@ def _build(job: int) -> None:
         meta = {
             "model": appconfig.get().semantic_model,
             "text_version": TEXT_VERSION,
-            "dim": DIM,
+            "dim": dim,
             "count": total,
             "source_mtime_ns": _source_mtime(),
             "vectors": vector_file.name,
@@ -468,7 +591,8 @@ def search(text: str, limit: int = TOP_K) -> list[tuple[int, float]]:
     hits.sort(key=lambda item: item[1], reverse=True)
     if not hits:
         return []
-    floor = max(MIN_SCORE, hits[0][1] - 0.05)
+    profile = _profile()
+    floor = max(profile["min_score"], hits[0][1] - profile["window"])
     return [item for item in hits if item[1] >= floor]
 
 

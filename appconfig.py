@@ -18,8 +18,8 @@ DEFAULTS = {
     "python": r"C:\Users\you\AppData\Local\Programs\Python\Python39\python.exe",
     "host": "127.0.0.1",
     "port": 8765,
-    "semantic_model": "intfloat/multilingual-e5-small",
-    "hf_endpoint": "https://hf-mirror.com",
+    "semantic_model": "ibm-granite/granite-embedding-311m-multilingual-r2",
+    "hf_endpoint": "https://huggingface.co",
 }
 
 
