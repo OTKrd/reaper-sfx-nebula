@@ -36,6 +36,8 @@ WEB = Path(__file__).resolve().parent / "web"
 SFX_DB = layout_build.SFX_DB
 NEBULA_DB = layout_build.NEBULA_DB
 
+SIMILAR_LIMIT = 200  # 找相似最多显示多少条（搜索结果仍按 results_layout.LIMIT）
+
 AUDIO_TYPES = {
     ".wav": "audio/wav",
     ".wave": "audio/wav",
@@ -621,7 +623,7 @@ def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: 
     picked = np.argpartition(scores, -want)[-want:]
     picked = picked[np.argsort(scores[picked])[::-1]]
     picked = picked[np.isfinite(scores[picked])]
-    ids = _filter_ids([int(ids_all[i]) for i in picked], dbs, min_sec, max_sec)[:results_layout.LIMIT]
+    ids = _filter_ids([int(ids_all[i]) for i in picked], dbs, min_sec, max_sec)[:SIMILAR_LIMIT]
     if not ids:
         return {**empty, "error": "没有找到相似的素材"}
     message = f"{how}找相似，前 {len(ids)} 条"
