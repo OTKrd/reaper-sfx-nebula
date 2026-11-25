@@ -33,6 +33,7 @@ const state = {
   selected: null,
   detail: null,
   hover: null,
+  similarLabel: "",
   tree: new Map(),
   openFolders: new Set(),
   focus: null,
@@ -424,10 +425,20 @@ function drawSea(dt) {
   g.globalAlpha = 1;
 }
 
+// 侧栏/播放条里滚动时暂停背景动画，主线程留给滚动；停下 0.25 秒后恢复
+let uiScrollUntil = 0;
+document.addEventListener("scroll", (ev) => {
+  if (ev.target instanceof Element && ev.target.closest(".panel, .transport")) uiScrollUntil = performance.now() + 250;
+}, { capture: true, passive: true });
+
 let lastTick = 0;
 function life(now) {
   requestAnimationFrame(life);
   if (document.hidden || now - lastTick < 33) return;
+  if (now < uiScrollUntil) {
+    lastTick = now;
+    return;
+  }
   const dt = lastTick ? Math.min(0.1, (now - lastTick) / 1000) : 0;
   lastTick = now;
   motionT = now / 1000;
@@ -830,6 +841,8 @@ function exitSearch() {
   const wasResults = resultsActive();
   leaveResults(wasResults);
   if (!wasResults && state.bounds) fitBounds(state.bounds, true);
+  state.similarLabel = "";
+  updateResultsToggle();
 }
 
 function updateResultsToggle() {
@@ -839,6 +852,21 @@ function updateResultsToggle() {
   button.hidden = !show;
   button.textContent = state.resultsHidden ? "回到结果视图" : "在星图里看";
   document.getElementById("results-bar").hidden = !state.searchActive;
+  placeResultsBar();
+}
+
+// 找相似时，结果说明和「返回星云 / 在星图里看」放到底栏；普通搜索仍在侧栏搜索框下面
+function placeResultsBar() {
+  const bar = document.getElementById("results-bar");
+  const row = document.getElementById("transport-results");
+  const bottom = Boolean(state.searchActive && state.similarLabel);
+  if (bottom && bar.parentElement !== row) row.append(bar);
+  if (!bottom && bar.parentElement === row) document.getElementById("search-meta").after(bar);
+  if (row.hidden === bottom) {
+    row.hidden = !bottom;
+    measureTransport();
+    requestDraw();
+  }
 }
 
 function toggleResults() {
@@ -1196,9 +1224,6 @@ function syncTransport() {
   stop.disabled = !hasFile;
   play.classList.toggle("is-playing", active);
   play.setAttribute("aria-label", active ? "暂停" : "试听");
-  const name = hasFile ? state.selected.file.name : "未选择素材";
-  document.getElementById("wave-name").textContent = name;
-  document.getElementById("wave-name").title = name;
   paintWave();
 }
 
@@ -1876,6 +1901,8 @@ async function runSearch() {
 
 function applyHits(data, label) {
   endTransition();
+  state.similarLabel = "";
+  document.getElementById("similar-meta").textContent = "";
   if (data.error && (!data.ids || label)) {
     state.searchActive = false;
     state.hitIds = new Set();
@@ -1899,9 +1926,15 @@ function applyHits(data, label) {
       ? `${label} · 最像的 ${fmtNum(view.n)} 个，分 ${view.groups.length} 组`
       : `${label} · ${fmtNum(data.returned)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
   }
-  document.getElementById("search-meta").textContent = data.semantic_message && !label
-    ? `${shown} · ${data.semantic_message}`
-    : shown;
+  if (label) {
+    state.similarLabel = label;
+    document.getElementById("similar-meta").textContent = shown;
+    document.getElementById("search-meta").textContent = "";
+  } else {
+    document.getElementById("search-meta").textContent = data.semantic_message
+      ? `${shown} · ${data.semantic_message}`
+      : shown;
+  }
   if (view) {
     enterResults(view);
     updateResultsToggle();
@@ -2215,7 +2248,6 @@ document.getElementById("fit").addEventListener("click", () => {
   else if (state.bounds) fitBounds(state.bounds, true);
 });
 document.getElementById("results-toggle").addEventListener("click", toggleResults);
-document.getElementById("results-exit").addEventListener("click", exitSearch);
 
 player.addEventListener("error", () => {
   if (!player.src) return;
@@ -2313,7 +2345,6 @@ canvas.addEventListener("dblclick", (ev) => {
 
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
-  if (ev.deltaY < 0) setPanel(false);
   endTransition();
   cancelAnim();
   const before = screenToWorld(ev.offsetX, ev.offsetY);
@@ -2355,7 +2386,9 @@ function setPanel(open) {
 document.getElementById("panel-toggle").addEventListener("click", () => {
   setPanel(document.body.classList.contains("panel-collapsed"));
 });
-new ResizeObserver(() => { measureTransport(); resizeWave(); }).observe(document.querySelector(".wave-box"));
+const transportObserver = new ResizeObserver(() => { measureTransport(); resizeWave(); });
+transportObserver.observe(document.querySelector(".wave-box"));
+transportObserver.observe(document.getElementById("transport"));
 measureTransport();
 resizeWave();
 syncTransport();

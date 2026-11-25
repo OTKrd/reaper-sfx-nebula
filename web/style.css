@@ -3,7 +3,7 @@
   --ink: #e8eefc;
   --muted: #93a0c2;
   --line: rgba(188, 206, 255, 0.16);
-  --panel: rgba(8, 10, 22, 0.78);
+  --panel: #0a1220; /* 纯色底：不用毛玻璃，后面的动画不会拖慢侧栏 */
   --accent: #d5e3ff;
 }
 
@@ -56,12 +56,15 @@ canvas.dragging { cursor: grabbing; }
   border: 1px solid var(--line);
   border-radius: 18px;
   background: var(--panel);
-  backdrop-filter: blur(16px);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+
+/* 侧栏和播放条各占一个合成层：原来的毛玻璃顺带做了这件事，去掉后要显式写，
+   否则它们和每帧重画的星图画布挤在一层，滚动列表时整块重绘 */
+.panel, .transport, .panel-toggle { will-change: transform; }
 
 .panel { transition: transform 0.25s ease, opacity 0.25s ease; }
 
@@ -81,7 +84,6 @@ body.panel-collapsed .panel {
   padding: 0;
   border-radius: 8px;
   background: var(--panel);
-  backdrop-filter: blur(16px);
   font-size: 18px;
   line-height: 1;
   transition: left 0.25s ease;
@@ -165,7 +167,12 @@ h1 {
   max-height: min(480px, 64vh);
   min-height: 96px;
   overflow: auto;
+  overscroll-behavior: contain;
+  contain: content;
   padding-right: 4px;
+  /* 不透明底色让浏览器在合成层上直接滚动，不用每帧重绘列表 */
+  background: var(--panel);
+  will-change: scroll-position;
 }
 
 .lib {
@@ -280,7 +287,7 @@ h1 {
 
 .actions {
   display: grid;
-  grid-template-columns: repeat(3, auto);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -404,13 +411,12 @@ button.rebuild { justify-self: start; }
   z-index: 4;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 10px;
+  padding: 12px 14px;
   transition: left 0.25s ease;
   border: 1px solid var(--line);
   border-radius: 16px;
-  background: rgba(8, 10, 22, 0.9);
-  backdrop-filter: blur(16px);
+  background: var(--panel);
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
 }
 
@@ -419,20 +425,20 @@ body.panel-collapsed .transport { left: 14px; }
 .transport-info {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 16px;
-  align-items: start;
-  padding: 0 2px;
+  gap: 20px;
+  align-items: center;
 }
 
 .transport-side {
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
+  align-items: stretch;
+  gap: 4px;
 }
 
 .transport-side .status {
-  max-width: 380px;
+  max-width: 360px;
+  min-height: 1.45em;
   text-align: right;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -441,8 +447,8 @@ body.panel-collapsed .transport { left: 14px; }
 
 .transport-main {
   display: grid;
-  grid-template-columns: auto auto auto minmax(0, 1fr) 200px;
-  gap: 10px;
+  grid-template-columns: auto auto auto minmax(0, 1fr);
+  gap: 8px;
   align-items: center;
 }
 
@@ -473,12 +479,29 @@ body.panel-collapsed .transport { left: 14px; }
 
 .wave-box {
   position: relative;
-  height: 64px;
+  height: 56px;
+  margin-left: 4px;
   min-width: 0;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.03);
   overflow: hidden;
   cursor: pointer;
+}
+
+/* 时间读数叠在波形右上角，不挡点击 */
+.wave-time {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(10, 18, 32, 0.72);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 .wave-box canvas {
@@ -488,27 +511,6 @@ body.panel-collapsed .transport { left: 14px; }
   display: block;
   cursor: pointer;
   background: transparent;
-}
-
-.transport-readout {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.transport-readout strong {
-  font-size: 13px;
-  font-weight: 620;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.transport-readout span {
-  color: var(--muted);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 .hint { line-height: 1.5; }
@@ -565,6 +567,24 @@ body.panel-collapsed .transport { left: 14px; }
   gap: 8px;
 }
 .results-bar[hidden], .results-bar button[hidden] { display: none; }
+
+/* 找相似的结果说明和按钮放在播放条最上面一行 */
+.transport-results {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 2px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.transport-results[hidden] { display: none; }
+.transport-results .meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transport-results .results-bar { flex: 0 0 auto; }
 .results-bar button {
   padding: 4px 10px;
   font-size: 12px;

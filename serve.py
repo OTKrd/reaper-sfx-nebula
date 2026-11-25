@@ -677,6 +677,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_file(WEB / "app.js", "text/javascript; charset=utf-8")
             elif path == "/style.css":
                 self.send_file(WEB / "style.css", "text/css; charset=utf-8")
+            elif path in ("/favicon.svg", "/favicon.ico"):
+                self.send_file(WEB / "favicon.svg", "image/svg+xml")
             else:
                 self.send_json({"error": "没有这个地址"}, 404)
         except Exception as exc:  # noqa: BLE001

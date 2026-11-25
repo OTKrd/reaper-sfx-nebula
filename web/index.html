@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>音效星云</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -23,7 +24,6 @@
     </label>
     <p id="search-meta" class="meta"></p>
     <div id="results-bar" class="results-bar" hidden>
-      <button type="button" id="results-exit" class="primary">返回星云</button>
       <button type="button" id="results-toggle" hidden>在星图里看</button>
     </div>
     <p id="semantic-line" class="meta"></p>
@@ -73,6 +73,9 @@
   <button type="button" id="panel-toggle" class="panel-toggle" aria-label="收起侧栏" title="收起侧栏">‹</button>
 
   <footer id="transport" class="transport">
+    <div id="transport-results" class="transport-results" hidden>
+      <p id="similar-meta" class="meta"></p>
+    </div>
     <div class="transport-info">
         <section id="detail" class="detail">
           <p class="detail-kicker" id="detail-kicker">未选中</p>
@@ -107,10 +110,7 @@
         </button>
         <div class="wave-box">
           <canvas id="wave"></canvas>
-        </div>
-        <div class="transport-readout">
-          <strong id="wave-name">未选择素材</strong>
-          <span id="wave-time">0:00.000 / 0:00.000</span>
+          <span id="wave-time" class="wave-time">0:00.000 / 0:00.000</span>
         </div>
     </div>
   </footer>
