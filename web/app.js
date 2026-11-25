@@ -1,6 +1,8 @@
 const GOLDEN = Math.PI * (3 - Math.sqrt(5));
-const viewLeft = 372;
-const transportH = 120;
+// 星图可用区域：左边让出侧栏，下边让出播放条；侧栏收起或播放条变高时更新
+const PANEL_LEFT = 372;
+let viewLeft = PANEL_LEFT;
+let transportH = 170;
 
 const canvas = document.getElementById("map");
 const ctx = canvas.getContext("2d");
@@ -31,10 +33,12 @@ const state = {
   selected: null,
   detail: null,
   hover: null,
+  tree: new Map(),
+  openFolders: new Set(),
+  focus: null,
 };
 
 const sprites = new Map();
-let dust = document.createElement("canvas");
 let raf = 0;
 let drag = null;
 let anim = null;
@@ -42,8 +46,15 @@ let searchSeq = 0;
 let ensuresThisFrame = 0;
 let playing = false;
 
+// 画布尺寸在 resize 时量一次缓存起来；每个星团都要换算坐标，逐次读 clientWidth 很慢
+let canvasW = 0;
+let canvasH = 0;
 function cssSize() {
-  return [canvas.clientWidth, canvas.clientHeight];
+  if (!canvasW) {
+    canvasW = canvas.clientWidth;
+    canvasH = canvas.clientHeight;
+  }
+  return [canvasW, canvasH];
 }
 
 function origins() {
@@ -92,6 +103,7 @@ function animateCam(to) {
     cam.k = from.k + (to.k - from.k) * e;
     draw();
     if (t < 1) requestAnimationFrame(step);
+    else if (anim === token) anim = null;
   }
   requestAnimationFrame(step);
 }
@@ -149,8 +161,16 @@ function libShown(lib) {
   return state.clusters.some((cluster) => cluster.db === lib.name && clusterShown(cluster));
 }
 
+const hslaCache = new Map();
 function hsla(h, a) {
-  return `hsla(${h}, 78%, 68%, ${a})`;
+  const key = Math.round(h) * 1000 + Math.round(a * 1000);
+  let s = hslaCache.get(key);
+  if (!s) {
+    s = `hsla(${Math.round(h)}, 78%, 68%, ${Math.round(a * 1000) / 1000})`;
+    if (hslaCache.size > 20000) hslaCache.clear();
+    hslaCache.set(key, s);
+  }
+  return s;
 }
 
 function glow(hue, strength) {
@@ -171,41 +191,261 @@ function glow(hue, strength) {
   return sprite;
 }
 
-function makeDust() {
-  const [w, h] = cssSize();
-  dust = document.createElement("canvas");
-  dust.width = Math.max(1, w);
-  dust.height = Math.max(1, h);
-  const g = dust.getContext("2d");
-  let seed = 11;
-  const rnd = () => {
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvasW = 0;
+  canvas.width = Math.round(canvas.clientWidth * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr);
+  seaResize();
+  requestDraw();
+}
+
+// ---- 生命感：星星轻微流动 + 深海背景 ----
+// 星星的偏移只在绘制时加，命中检测仍用原位置（偏移不到 2 像素，点击容差 11 像素）。
+// 整体限 30 帧，页面隐藏时停；系统设了减少动画时只画静态背景。
+const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+const motionOn = !reduceMotion;
+let motionT = 0;
+let flowX = 0;
+let flowY = 0;
+
+function flow(sx, sy, seed, amp) {
+  if (!motionOn) {
+    flowX = 0;
+    flowY = 0;
+    return;
+  }
+  const a = ((seed * 0.6180339887) % 1) * 6.2832;
+  const b = ((seed * 0.4142135623) % 1) * 6.2832;
+  const t = motionT;
+  // 一层随位置缓慢推进的"水流"，邻近的星一起动；再叠一层每颗星自己的不规则抖动
+  const cx = Math.sin(sy * 0.011 + t * 0.55) + 0.6 * Math.sin(sx * 0.007 - t * 0.37);
+  const cy = Math.cos(sx * 0.009 + t * 0.43) + 0.6 * Math.sin(sy * 0.006 + t * 0.29);
+  const jx = Math.sin(t * 0.83 + a) + 0.5 * Math.sin(t * 1.97 + b * 1.7);
+  const jy = Math.cos(t * 0.71 + b) + 0.5 * Math.sin(t * 1.53 + a * 2.3);
+  flowX = amp * (0.45 * cx + 0.35 * jx);
+  flowY = amp * (0.45 * cy + 0.35 * jy);
+}
+
+function twinkle(seed) {
+  if (!motionOn) return 1;
+  const a = ((seed * 0.7548776662) % 1) * 6.2832;
+  const v = 0.84 + 0.16 * Math.sin(motionT * (0.9 + ((seed * 0.31) % 1) * 1.4) + a);
+  return Math.round(v * 16) / 16; // 分 16 档，配合 hsla 的字符串缓存
+}
+
+// 深海背景：画在半分辨率的 #sea 上。底色和远处的光一次画好缓存，
+// 每帧只叠几道缓慢摆动的顶光和往下飘的海雪，开销很小。
+const sea = document.getElementById("sea");
+const seaCtx = sea.getContext("2d");
+const SEA_SCALE = 0.5;
+let seaBase = null;
+// 背景跟着镜头动：按每帧镜头的变化累加，跨视图切换也不会跳
+const bg = { panX: 0, panY: 0, zoom: 0, camX: null, camY: 0, camK: 1, drawnAt: -1 };
+let shaftSprite = null;
+const shafts = [];
+const snow = [];
+
+function seededRandom(seed) {
+  return () => {
     seed = (seed * 16807) % 2147483647;
     return (seed - 1) / 2147483646;
   };
-  for (let i = 0; i < 240; i += 1) {
-    const x = rnd() * w;
-    const y = rnd() * h;
-    g.fillStyle = `rgba(255,255,255,${0.12 + rnd() * 0.45})`;
-    const s = rnd() < 0.92 ? 1 : 1.7;
-    g.fillRect(x, y, s, s);
-  }
 }
 
-function resize() {
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(canvas.clientWidth * dpr);
-  canvas.height = Math.round(canvas.clientHeight * dpr);
-  makeDust();
-  requestDraw();
+function makeSeaBase(w, h) {
+  const base = document.createElement("canvas");
+  base.width = w;
+  base.height = h;
+  const g = base.getContext("2d");
+  // 上面透一点蓝绿，越往下越接近黑
+  const depth = g.createLinearGradient(0, 0, 0, h);
+  depth.addColorStop(0, "#0b2a3d");
+  depth.addColorStop(0.35, "#071a2b");
+  depth.addColorStop(0.75, "#040d1a");
+  depth.addColorStop(1, "#020610");
+  g.fillStyle = depth;
+  g.fillRect(0, 0, w, h);
+  // 水面方向的一团散射光
+  const haze = g.createRadialGradient(w * 0.62, -h * 0.15, 0, w * 0.62, -h * 0.15, h * 0.95);
+  haze.addColorStop(0, "rgba(70, 160, 190, 0.22)");
+  haze.addColorStop(0.5, "rgba(30, 100, 140, 0.08)");
+  haze.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.fillStyle = haze;
+  g.fillRect(0, 0, w, h);
+  // 底部更深的暗影
+  const floor = g.createRadialGradient(w * 0.5, h * 1.25, 0, w * 0.5, h * 1.25, h * 0.9);
+  floor.addColorStop(0, "rgba(0, 0, 0, 0.55)");
+  floor.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.fillStyle = floor;
+  g.fillRect(0, 0, w, h);
+  return base;
 }
+
+function makeShaftSprite() {
+  // 一道竖直的光柱：横向两边淡出，纵向往下淡出
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 256;
+  const g = c.getContext("2d");
+  const across = g.createLinearGradient(0, 0, 64, 0);
+  across.addColorStop(0, "rgba(120, 210, 230, 0)");
+  across.addColorStop(0.5, "rgba(120, 210, 230, 1)");
+  across.addColorStop(1, "rgba(120, 210, 230, 0)");
+  g.fillStyle = across;
+  g.fillRect(0, 0, 64, 256);
+  g.globalCompositeOperation = "destination-in";
+  const down = g.createLinearGradient(0, 0, 0, 256);
+  down.addColorStop(0, "rgba(0, 0, 0, 1)");
+  down.addColorStop(0.55, "rgba(0, 0, 0, 0.35)");
+  down.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.fillStyle = down;
+  g.fillRect(0, 0, 64, 256);
+  return c;
+}
+
+function seaResize() {
+  const w = Math.max(1, Math.round(sea.clientWidth * SEA_SCALE));
+  const h = Math.max(1, Math.round(sea.clientHeight * SEA_SCALE));
+  if (sea.width === w && sea.height === h && seaBase) return;
+  sea.width = w;
+  sea.height = h;
+  seaBase = makeSeaBase(w, h);
+  shaftSprite = shaftSprite || makeShaftSprite();
+  const rnd = seededRandom(23);
+  shafts.length = 0;
+  for (let i = 0; i < 5; i += 1) {
+    shafts.push({
+      x: (0.3 + 0.13 * i + (rnd() - 0.5) * 0.08) * w,
+      width: (0.05 + rnd() * 0.07) * w,
+      len: (0.65 + rnd() * 0.35) * h,
+      lean: -0.18 - rnd() * 0.1,
+      alpha: 0.035 + rnd() * 0.04,
+      seed: rnd() * 100,
+    });
+  }
+  snow.length = 0;
+  const count = Math.round(Math.min(220, Math.max(80, (w * h) / 900)));
+  for (let i = 0; i < count; i += 1) {
+    const near = rnd();
+    snow.push({
+      depth: near,
+      x: rnd() * w,
+      y: rnd() * h,
+      size: near > 0.9 ? 1.5 : 1,
+      alpha: 0.12 + near * 0.32,
+      fall: 1.2 + near * 3.5,
+      seed: rnd() * 100,
+    });
+  }
+  drawSea(0);
+}
+
+function trackCamera() {
+  if (bg.camX === null) {
+    bg.camX = cam.x;
+    bg.camY = cam.y;
+    bg.camK = cam.k;
+    return false;
+  }
+  if (bg.camX === cam.x && bg.camY === cam.y && bg.camK === cam.k) return false;
+  const [w, h] = cssSize();
+  const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+  bg.panX += clamp((bg.camX - cam.x) * cam.k, w);
+  bg.panY += clamp((bg.camY - cam.y) * cam.k, h);
+  bg.zoom = Math.max(-2.5, Math.min(4, bg.zoom + clamp(Math.log(cam.k / bg.camK), 0.6)));
+  bg.camX = cam.x;
+  bg.camY = cam.y;
+  bg.camK = cam.k;
+  return true;
+}
+
+// 星图重画时如果镜头动了，背景同一帧跟着重画，避免背景只有 30 帧而星图 60 帧
+function syncSea() {
+  if (trackCamera()) drawSea(0);
+}
+
+function wrap(v, size) {
+  const r = v % size;
+  return r < 0 ? r + size : r;
+}
+
+function drawSea(dt) {
+  const g = seaCtx;
+  const w = sea.width;
+  const h = sea.height;
+  if (!seaBase) return;
+  if (dt > 0) trackCamera();
+  const S = SEA_SCALE;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalAlpha = 1;
+  g.globalCompositeOperation = "source-over";
+
+  // 远处的水：放大时只略微放大，平移时只略微移动，移动量不超出画面边缘
+  const bs = Math.exp(Math.max(0, bg.zoom) * 0.07) * 1.04;
+  const maxX = ((bs - 1) * w) / 2;
+  const maxY = ((bs - 1) * h) / 2;
+  const tx = Math.max(-maxX, Math.min(maxX, bg.panX * 0.02 * S));
+  const ty = Math.max(-maxY, Math.min(maxY, bg.panY * 0.02 * S));
+  g.drawImage(seaBase, (w - w * bs) / 2 + tx, (h - h * bs) / 2 + ty, w * bs, h * bs);
+  const t = motionT;
+
+  // 顶光：跟远处的水一起移动
+  g.globalCompositeOperation = "lighter";
+  for (const s of shafts) {
+    const sway = Math.sin(t * 0.07 + s.seed) * 0.06 + Math.sin(t * 0.031 + s.seed * 2) * 0.04;
+    const flicker = 0.75 + 0.25 * Math.sin(t * 0.23 + s.seed * 3) * Math.sin(t * 0.13 + s.seed);
+    g.save();
+    g.translate(w / 2 + (s.x - w / 2) * bs + tx, -h * 0.05 + ty);
+    g.rotate(s.lean + sway);
+    g.globalAlpha = s.alpha * flicker;
+    g.drawImage(shaftSprite, (-s.width * bs) / 2, 0, s.width * bs, s.len * bs);
+    g.restore();
+  }
+
+  // 海雪：越近的颗粒跟镜头动得越多，放大时从中心往外散开，像在往前游
+  g.globalCompositeOperation = "source-over";
+  g.fillStyle = "rgb(190, 225, 235)";
+  const W = w + 8;
+  const H = h + 8;
+  for (const p of snow) {
+    if (dt > 0) {
+      p.y += p.fall * dt;
+      p.x += Math.sin(t * 0.4 + p.seed) * 1.6 * dt;
+    }
+    const zs = Math.max(0.35, Math.min(7, Math.exp(bg.zoom * (0.12 + 0.38 * p.depth))));
+    const pf = (0.05 + 0.25 * p.depth) * S;
+    const x = wrap((p.x - w / 2) * zs + w / 2 + bg.panX * pf + 4, W) - 4;
+    const y = wrap((p.y - h / 2) * zs + h / 2 + bg.panY * pf + 4, H) - 4;
+    const size = p.size * Math.min(2.6, Math.sqrt(zs));
+    g.globalAlpha = p.alpha * (0.7 + 0.3 * Math.sin(t * 0.9 + p.seed));
+    g.fillRect(x, y, size, size);
+  }
+  g.globalAlpha = 1;
+}
+
+let lastTick = 0;
+function life(now) {
+  requestAnimationFrame(life);
+  if (document.hidden || now - lastTick < 33) return;
+  const dt = lastTick ? Math.min(0.1, (now - lastTick) / 1000) : 0;
+  lastTick = now;
+  motionT = now / 1000;
+  drawSea(dt);
+  // 镜头动画、过渡、拖动时它们自己会重画，这里不重复
+  if (!anim && !state.trans && !raf && state.clusters.length) draw();
+}
+if (motionOn) requestAnimationFrame(life);
 
 function draw() {
   const dpr = window.devicePixelRatio || 1;
   const [w, h] = cssSize();
   ensuresThisFrame = 0;
+  starsLastFrame = starsThisFrame;
+  starsThisFrame = 0;
+  syncSea();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  ctx.drawImage(dust, 0, 0);
   if (state.trans) {
     drawTransition();
     return;
@@ -230,6 +470,8 @@ function draw() {
   ctx.globalCompositeOperation = "source-over";
 
   const labels = [];
+  // 缩得很小时星团是一个个小点，按颜色分桶一次画完，比逐个 fillRect 快很多
+  const dots = new Map();
   for (const cluster of state.clusters) {
     if (!clusterShown(cluster)) continue;
     const [sx, sy] = worldToScreen(cluster.x, cluster.y);
@@ -237,12 +479,16 @@ function draw() {
     if (sx + sr < viewLeft - 30 || sx - sr > w + 30 || sy + sr < -30 || sy - sr > h + 30) continue;
     const hue = (cluster.hue + (cluster.id % 5) * 7) % 360;
     if (sr < 1.6) {
-      ctx.fillStyle = hsla(hue, 0.9);
-      ctx.fillRect(sx, sy, 1.6, 1.6);
+      flow(sx, sy, cluster.id, 0.9);
+      const style = hsla(hue, 0.9 * twinkle(cluster.id));
+      let list = dots.get(style);
+      if (!list) dots.set(style, (list = []));
+      list.push(sx + flowX, sy + flowY);
     } else if (sr < 16) {
+      flow(sx, sy, cluster.id, 1.1);
       ctx.beginPath();
-      ctx.fillStyle = hsla(hue, 0.38);
-      ctx.arc(sx, sy, Math.max(1.6, sr * 0.62), 0, Math.PI * 2);
+      ctx.fillStyle = hsla(hue, 0.38 * twinkle(cluster.id));
+      ctx.arc(sx + flowX, sy + flowY, Math.max(1.6, sr * 0.62), 0, Math.PI * 2);
       ctx.fill();
     } else {
       ctx.drawImage(glow(hue, 0.85), sx - sr * 1.65, sy - sr * 1.65, sr * 3.3, sr * 3.3);
@@ -258,8 +504,16 @@ function draw() {
     if (sr > 36) drawStars(cluster, hue);
   }
 
+  for (const [style, list] of dots) {
+    ctx.fillStyle = style;
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i += 2) ctx.rect(list[i], list[i + 1], 1.6, 1.6);
+    ctx.fill();
+  }
+
   drawLabels(labels);
   drawLibraryNames();
+  drawFocus();
 }
 
 function hueFor(db) {
@@ -319,8 +573,11 @@ function drawResultsPoints() {
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const point = list[i];
     if (!resultPointVisible(point)) continue;
-    const [sx, sy] = worldToScreen(point.x, point.y);
+    let [sx, sy] = worldToScreen(point.x, point.y);
     if (sx < viewLeft - 20 || sx > w + 20 || sy < -20 || sy > h + 20) continue;
+    flow(sx, sy, point.id, 1.4);
+    sx += flowX;
+    sy += flowY;
     drawResultPoint(point, sx, sy, resultStyle(point), 1, selectedId);
   }
 }
@@ -628,6 +885,13 @@ function fitMatchedClusters() {
   }
 }
 
+// 同一颜色的星星合成一条路径一次填充；屏幕外的跳过；世界坐标算一次存在文件上。
+// 屏幕上星星很多时不做闪烁，每个星团只剩一两次填充。
+const starBatch = new Map();
+let starsThisFrame = 0;
+// 按上一帧画面内的星星总数决定，整屏一起停或一起动
+let starsLastFrame = 0;
+
 function drawStars(cluster, hue) {
   const files = state.fileCache.get(cluster.id);
   if (!files) {
@@ -636,25 +900,56 @@ function drawStars(cluster, hue) {
   }
   const n = cluster.n || files.length;
   const selectedId = state.selected && state.selected.file ? state.selected.file.id : null;
+  const [w, h] = cssSize();
+  const [ox, oy] = origins();
+  const busy = starsLastFrame > 3000;
+  const base = state.searchActive ? 0.28 : 0.92;
+  const plain = hsla(hue, base);
+  let selected = null;
+  starBatch.clear();
   for (const file of files) {
     if (!durationOk(file.duration)) continue;
-    const hot = state.searchActive && state.hitIds.has(file.id);
-    const [wx, wy] = starWorld(cluster, file.ord, n);
-    const [sx, sy] = worldToScreen(wx, wy);
-    const dur = file.duration || 0.25;
-    let rad = Math.max(1.5, Math.min(5.2, 1.25 + Math.sqrt(dur) * 1.15));
-    if (hot) rad += 1.1;
-    ctx.beginPath();
-    ctx.fillStyle = hot ? "rgba(255, 236, 196, 0.98)" : hsla(hue, state.searchActive ? 0.28 : 0.92);
-    ctx.arc(sx, sy, rad, 0, Math.PI * 2);
-    ctx.fill();
-    if (file.id === selectedId) {
-      ctx.beginPath();
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.4;
-      ctx.arc(sx, sy, rad + 4, 0, Math.PI * 2);
-      ctx.stroke();
+    if (file._c !== cluster.id || file._n !== n) {
+      const [wx, wy] = starWorld(cluster, file.ord, n);
+      file._wx = wx;
+      file._wy = wy;
+      file._c = cluster.id;
+      file._n = n;
+      const dur = file.duration || 0.25;
+      file._r = Math.max(1.5, Math.min(5.2, 1.25 + Math.sqrt(dur) * 1.15));
     }
+    let sx = (file._wx - cam.x) * cam.k + ox;
+    let sy = (file._wy - cam.y) * cam.k + oy;
+    if (sx < viewLeft - 8 || sx > w + 8 || sy < -8 || sy > h + 8) continue;
+    starsThisFrame += 1;
+    if (!busy) {
+      flow(sx, sy, file.id, 1.6);
+      sx += flowX;
+      sy += flowY;
+    }
+    const hot = state.searchActive && state.hitIds.has(file.id);
+    const rad = hot ? file._r + 1.1 : file._r;
+    const style = hot ? "rgba(255, 236, 196, 0.98)" : busy ? plain : hsla(hue, base * twinkle(file.id));
+    let list = starBatch.get(style);
+    if (!list) starBatch.set(style, (list = []));
+    list.push(sx, sy, rad);
+    if (file.id === selectedId) selected = [sx, sy, rad];
+  }
+  for (const [style, list] of starBatch) {
+    ctx.fillStyle = style;
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i += 3) {
+      ctx.moveTo(list[i] + list[i + 2], list[i + 1]);
+      ctx.arc(list[i], list[i + 1], list[i + 2], 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+  if (selected) {
+    ctx.beginPath();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.4;
+    ctx.arc(selected[0], selected[1], selected[2] + 4, 0, Math.PI * 2);
+    ctx.stroke();
   }
 }
 
@@ -1352,11 +1647,12 @@ function renderLibraries() {
   const box = document.getElementById("libs");
   box.replaceChildren();
   for (const lib of state.libraries) {
-    const row = document.createElement("label");
+    const row = document.createElement("div");
     row.className = "lib";
     const input = document.createElement("input");
     input.type = "checkbox";
     input.checked = !state.hidden.has(lib.name);
+    input.title = "勾选后在星图和搜索里显示";
     input.addEventListener("change", () => {
       if (input.checked) state.hidden.delete(lib.name);
       else state.hidden.add(lib.name);
@@ -1366,15 +1662,186 @@ function renderLibraries() {
     const swatch = document.createElement("i");
     swatch.className = "swatch";
     swatch.style.background = `hsl(${lib.hue} 75% 62%)`;
-    const name = document.createElement("span");
+    const name = document.createElement("button");
+    name.type = "button";
     name.className = "name";
     name.textContent = lib.label;
+    name.title = "在星图里定位这个素材库";
+    name.addEventListener("click", () => locateLibrary(lib));
     const count = document.createElement("span");
     count.className = "count";
     count.textContent = fmtNum(lib.n);
-    row.append(input, swatch, name, count);
+    const root = state.tree.get(lib.name);
+    const caret = folderCaret(root, lib.name);
+    row.append(input, swatch, name, count, caret);
     box.append(row);
+    const sub = document.createElement("div");
+    sub.className = "folders";
+    box.append(sub);
+    bindCaret(caret, sub, root, lib.name);
   }
+}
+
+// 素材库的子文件夹：按星团的文件夹标签（"A / B / C"）拼成树，展开时才生成。
+function buildTree() {
+  state.tree = new Map();
+  for (const cluster of state.clusters) {
+    let node = state.tree.get(cluster.db);
+    if (!node) {
+      node = { name: "", path: "", children: new Map(), clusters: [], n: 0 };
+      state.tree.set(cluster.db, node);
+    }
+    node.n += cluster.n;
+    const parts = String(cluster.label || cluster.name || "").split(" / ").filter(Boolean);
+    for (const part of parts) {
+      let child = node.children.get(part);
+      if (!child) {
+        child = { name: part, path: node.path ? `${node.path} / ${part}` : part, children: new Map(), clusters: [], n: 0 };
+        node.children.set(part, child);
+      }
+      child.n += cluster.n;
+      node = child;
+    }
+    node.clusters.push(cluster);
+  }
+}
+
+function folderCaret(node, db) {
+  const caret = document.createElement("button");
+  caret.type = "button";
+  caret.className = "caret";
+  caret.textContent = "▶";
+  if (!node || node.children.size === 0) {
+    caret.classList.add("blank");
+    caret.disabled = true;
+    return caret;
+  }
+  caret.title = "显示子文件夹";
+  if (state.openFolders.has(`${db}\u0001${node.path}`)) caret.classList.add("open");
+  return caret;
+}
+
+function bindCaret(caret, sub, node, db) {
+  if (caret.disabled) return;
+  const key = `${db}\u0001${node.path}`;
+  const fill = () => {
+    sub.replaceChildren();
+    const kids = [...node.children.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, "zh-CN", { numeric: true, sensitivity: "base" }));
+    for (const child of kids) {
+      const row = document.createElement("div");
+      row.className = "folder";
+      const childCaret = folderCaret(child, db);
+      const name = document.createElement("button");
+      name.type = "button";
+      name.className = "name";
+      name.textContent = child.name;
+      name.title = `${child.path}\n在星图里定位`;
+      name.addEventListener("click", () => locateFolder(child, db));
+      const count = document.createElement("span");
+      count.className = "count";
+      count.textContent = fmtNum(child.n);
+      row.append(childCaret, name, count);
+      sub.append(row);
+      const childSub = document.createElement("div");
+      childSub.className = "folders";
+      sub.append(childSub);
+      bindCaret(childCaret, childSub, child, db);
+    }
+  };
+  if (state.openFolders.has(key)) fill();
+  caret.addEventListener("click", () => {
+    if (state.openFolders.has(key)) {
+      state.openFolders.delete(key);
+      caret.classList.remove("open");
+      sub.replaceChildren();
+    } else {
+      state.openFolders.add(key);
+      caret.classList.add("open");
+      fill();
+    }
+  });
+}
+
+function subtreeClusters(node, out = []) {
+  out.push(...node.clusters);
+  for (const child of node.children.values()) subtreeClusters(child, out);
+  return out;
+}
+
+// 从结果视图回到星图，镜头停在进结果视图之前的位置，再飞向目标。
+function backToMap() {
+  endTransition();
+  if (!resultsActive()) return;
+  state.resultsHidden = true;
+  if (state.globalCam) {
+    cam.x = state.globalCam.x;
+    cam.y = state.globalCam.y;
+    cam.k = state.globalCam.k;
+    state.fitK = state.globalFitK || state.fitK;
+  }
+  state.globalCam = null;
+  updateResultsToggle();
+}
+
+function flyTo(bounds, focus) {
+  backToMap();
+  const next = fitCam(bounds);
+  next.k = clampK(next.k * 0.92);
+  animateCam(next);
+  state.focus = { ...focus, t0: performance.now() };
+  requestDraw();
+}
+
+function locateLibrary(lib) {
+  if (state.hidden.has(lib.name)) setStatus("这个素材库没有勾选，星图里不显示");
+  const r = lib.r;
+  flyTo({ minX: lib.x - r, minY: lib.y - r, maxX: lib.x + r, maxY: lib.y + r }, { x: lib.x, y: lib.y, r });
+}
+
+function locateFolder(node, db) {
+  if (state.hidden.has(db)) setStatus("这个素材库没有勾选，星图里不显示");
+  const list = subtreeClusters(node);
+  if (!list.length) return;
+  if (list.length === 1) {
+    backToMap();
+    const cluster = list[0];
+    zoomToCluster(cluster);
+    selectCluster(cluster);
+    state.focus = { x: cluster.x, y: cluster.y, r: cluster.r, t0: performance.now() };
+    return;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of list) {
+    minX = Math.min(minX, c.x - c.r);
+    maxX = Math.max(maxX, c.x + c.r);
+    minY = Math.min(minY, c.y - c.r);
+    maxY = Math.max(maxY, c.y + c.r);
+  }
+  const x = (minX + maxX) / 2;
+  const y = (minY + maxY) / 2;
+  flyTo({ minX, minY, maxX, maxY }, { x, y, r: Math.hypot(maxX - minX, maxY - minY) / 2 });
+}
+
+function drawFocus() {
+  const f = state.focus;
+  if (!f) return;
+  const age = (performance.now() - f.t0) / 1800;
+  if (age >= 1) {
+    state.focus = null;
+    return;
+  }
+  const [sx, sy] = worldToScreen(f.x, f.y);
+  const sr = Math.max(14, f.r * cam.k) * (1 + 0.06 * age);
+  ctx.beginPath();
+  ctx.strokeStyle = `rgba(255, 255, 255, ${0.7 * (1 - age)})`;
+  ctx.lineWidth = 1.5;
+  ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+  ctx.stroke();
+  if (!motionOn) requestDraw();
 }
 
 function visibleDbParams(params) {
@@ -1588,6 +2055,7 @@ function applyOverview(data) {
   state.trans = null;
   updateResultsToggle();
   state.bounds = data.bounds;
+  buildTree();
   document.getElementById("summary").textContent =
     `${fmtNum(data.files)} 个文件 · ${fmtNum(state.clusters.length)} 个星团 · ${fmtNum(state.libraries.length)} 个素材库`;
   renderLibraries();
@@ -1845,6 +2313,7 @@ canvas.addEventListener("dblclick", (ev) => {
 
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
+  if (ev.deltaY < 0) setPanel(false);
   endTransition();
   cancelAnim();
   const before = screenToWorld(ev.offsetX, ev.offsetY);
@@ -1856,9 +2325,38 @@ canvas.addEventListener("wheel", (ev) => {
 }, { passive: false });
 
 window.addEventListener("resize", () => {
+  measureTransport();
   resize();
   resizeWave();
 });
+
+function measureTransport() {
+  const box = document.getElementById("transport");
+  if (box) transportH = box.offsetHeight + 28;
+}
+
+// 侧栏收起/展开。改 viewLeft 时同步挪镜头，画面上的星不跳。
+function setPanel(open) {
+  const collapsed = document.body.classList.contains("panel-collapsed");
+  if (collapsed === !open) return;
+  document.body.classList.toggle("panel-collapsed", !open);
+  const btn = document.getElementById("panel-toggle");
+  btn.textContent = open ? "‹" : "›";
+  btn.title = open ? "收起侧栏" : "展开侧栏";
+  btn.setAttribute("aria-label", btn.title);
+  const next = open ? PANEL_LEFT : 0;
+  cam.x += (next - viewLeft) / 2 / cam.k;
+  viewLeft = next;
+  // 播放条宽度跟着变，等过渡结束后重量波形画布
+  setTimeout(() => { measureTransport(); resizeWave(); }, 280);
+  requestDraw();
+}
+
+document.getElementById("panel-toggle").addEventListener("click", () => {
+  setPanel(document.body.classList.contains("panel-collapsed"));
+});
+new ResizeObserver(() => { measureTransport(); resizeWave(); }).observe(document.querySelector(".wave-box"));
+measureTransport();
 resizeWave();
 syncTransport();
 

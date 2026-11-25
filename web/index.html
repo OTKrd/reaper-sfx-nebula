@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <canvas id="sea"></canvas>
   <canvas id="map"></canvas>
   <div class="vignette"></div>
 
@@ -51,23 +52,6 @@
       <ul id="saved-list" class="saved-list"></ul>
     </div>
 
-    <section id="detail" class="detail">
-      <p class="detail-kicker" id="detail-kicker">未选中</p>
-      <h2 id="detail-name">点一颗星，或点一个星团</h2>
-      <p id="detail-meta" class="detail-meta"></p>
-      <p id="detail-desc" class="detail-desc"></p>
-      <p id="detail-path" class="detail-path"></p>
-    </section>
-
-    <div class="actions">
-      <button type="button" id="insert" disabled>插入当前轨道</button>
-      <button type="button" id="insert-new" disabled>插入新轨道</button>
-      <button type="button" id="reveal" disabled>在资源管理器中显示</button>
-      <button type="button" id="favorite" disabled>收藏</button>
-      <button type="button" id="similar" disabled>找相似</button>
-      <button type="button" id="fit">回到全图</button>
-    </div>
-    <p id="status" class="status"></p>
     <p class="hint">滚轮缩放，拖拽平移。单击选中，双击星团进入。双击星星或按空格试听。底部波形单击定位，拖动框选一段，插入时只插选区；双击波形取消选区。↑↓ 切换上一个/下一个并试听，←→ 移动播放光标（Shift 走大步），F 收藏。</p>
     <details class="setup">
       <summary>路径、依赖与重建</summary>
@@ -86,24 +70,48 @@
       </div>
     </details>
   </aside>
+  <button type="button" id="panel-toggle" class="panel-toggle" aria-label="收起侧栏" title="收起侧栏">‹</button>
 
   <footer id="transport" class="transport">
-    <button type="button" id="play" class="icon" aria-label="试听" disabled>
-      <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/></svg>
-      <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.2v14H7V5zm6.8 0H17v14h-3.2V5z" fill="currentColor"/></svg>
-    </button>
-    <button type="button" id="stop" class="icon" aria-label="停止" disabled>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>
-    </button>
-    <button type="button" id="loop" class="icon" aria-label="循环" aria-pressed="false">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h9.2l-1.8-1.8 1.4-1.4L20.2 8l-4.4 4.2-1.4-1.4L16.2 9H7a3 3 0 0 0-3 3v1H2v-1a5 5 0 0 1 5-5zm10 10H7.8l1.8 1.8-1.4 1.4L3.8 16l4.4-4.2 1.4 1.4L8 15h9a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5z" fill="currentColor"/></svg>
-    </button>
-    <div class="wave-box">
-      <canvas id="wave"></canvas>
+    <div class="transport-info">
+        <section id="detail" class="detail">
+          <p class="detail-kicker" id="detail-kicker">未选中</p>
+          <h2 id="detail-name">点一颗星，或点一个星团</h2>
+          <p id="detail-meta" class="detail-meta"></p>
+          <p id="detail-desc" class="detail-desc"></p>
+          <p id="detail-path" class="detail-path"></p>
+        </section>
+
+      <div class="transport-side">
+            <div class="actions">
+              <button type="button" id="insert" disabled>插入当前轨道</button>
+              <button type="button" id="insert-new" disabled>插入新轨道</button>
+              <button type="button" id="reveal" disabled>在资源管理器中显示</button>
+              <button type="button" id="favorite" disabled>收藏</button>
+              <button type="button" id="similar" disabled>找相似</button>
+              <button type="button" id="fit">回到全图</button>
+            </div>
+            <p id="status" class="status"></p>
+      </div>
     </div>
-    <div class="transport-readout">
-      <strong id="wave-name">未选择素材</strong>
-      <span id="wave-time">0:00.000 / 0:00.000</span>
+    <div class="transport-main">
+        <button type="button" id="play" class="icon" aria-label="试听" disabled>
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/></svg>
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.2v14H7V5zm6.8 0H17v14h-3.2V5z" fill="currentColor"/></svg>
+        </button>
+        <button type="button" id="stop" class="icon" aria-label="停止" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>
+        </button>
+        <button type="button" id="loop" class="icon" aria-label="循环" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h9.2l-1.8-1.8 1.4-1.4L20.2 8l-4.4 4.2-1.4-1.4L16.2 9H7a3 3 0 0 0-3 3v1H2v-1a5 5 0 0 1 5-5zm10 10H7.8l1.8 1.8-1.4 1.4L3.8 16l4.4-4.2 1.4 1.4L8 15h9a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5z" fill="currentColor"/></svg>
+        </button>
+        <div class="wave-box">
+          <canvas id="wave"></canvas>
+        </div>
+        <div class="transport-readout">
+          <strong id="wave-name">未选择素材</strong>
+          <span id="wave-time">0:00.000 / 0:00.000</span>
+        </div>
     </div>
   </footer>
 
