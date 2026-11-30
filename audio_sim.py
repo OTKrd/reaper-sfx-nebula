@@ -186,6 +186,10 @@ def stop_build() -> None:
 
 def resume_if_interrupted() -> None:
     """上次没算完、也不是用户点的暂停（比如关机了），星云启动时接着算。"""
+    import deps
+
+    if deps.missing_message("按声音找相似"):
+        return
     progress = read_progress()
     if progress.get("phase") in {"model", "encode"} and not running():
         start_build()

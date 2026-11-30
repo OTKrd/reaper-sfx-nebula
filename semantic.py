@@ -214,6 +214,12 @@ def cache_valid() -> bool:
 
 def ensure_async(force: bool = False) -> None:
     global _job
+    import deps
+
+    missing = deps.missing_message("语义检索")
+    if missing:
+        _set(ready=False, phase="error", message="语义检索没开：缺依赖，只能用关键词搜索", error=missing, progress=0)
+        return
     with _lock:
         busy = _status.get("phase") in {"read", "model", "encode"}
         if busy and not force:

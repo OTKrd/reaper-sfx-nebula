@@ -19,11 +19,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+import deps  # 只用标准库。先查必需的包，缺了把原因报给用户，不要只在日志里留一行 ImportError
+
+if __name__ == "__main__":
+    _problems = deps.fatal()
+    if _problems:
+        deps.report_fatal(_problems)
+        sys.exit(1)
+
 import numpy as np
 
 import appconfig
 import audio_sim
-import deps
 import layout_build
 import results_layout
 import library
@@ -585,6 +592,9 @@ def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: 
             return {**empty, "error": "语义索引里没有这个文件"}
     audio = None
     if use_audio:
+        missing = deps.missing_message("按声音找相似")
+        if missing:
+            return {**empty, "error": missing}
         row = lookup_file(file_id)
         try:
             audio = audio_sim.scores_for(file_id, row["path"] if row is not None else "")
@@ -638,6 +648,9 @@ def similar_files(file_id: int, dbs: list[str], min_sec: float | None, max_sec: 
 
 def insert_into_reaper(path: str, new_track: bool, fallback_length: float,
                        sel_start: float | None = None, sel_end: float | None = None) -> dict:
+    missing = deps.missing_message("在浏览器里插入 REAPER")
+    if missing:
+        raise RuntimeError(missing + "。也可以从 REAPER 里运行 SFX_Nebula 打开星云，在那个窗口里插入不需要 reapy")
     import reapy
     from reapy import reascript_api as RPR
 
@@ -789,9 +802,9 @@ class Handler(BaseHTTPRequestHandler):
         """声音向量的后台计算：action = start | stop"""
         action = body.get("action")
         if action == "start":
-            ready = any(item["name"] == "按声音找相似" and item["ok"] for item in deps.check()["items"])
-            if not ready:
-                self.send_json({"ok": False, "error": "还没装按声音找相似要的依赖，见侧栏底部的依赖检查"}, 400)
+            missing = deps.missing_message("按声音找相似")
+            if missing:
+                self.send_json({"ok": False, "error": missing}, 400)
                 return
             started = audio_sim.start_build()
             self.send_json({"ok": True, "started": started, "audio": audio_sim.status()})
@@ -826,9 +839,9 @@ class Handler(BaseHTTPRequestHandler):
             start_build(force=True)
             self.send_json({"ok": True})
         elif target == "semantic":
-            semantic_ready = any(item["name"] == "语义检索" and item["ok"] for item in deps.check()["items"])
-            if not semantic_ready:
-                self.send_json({"ok": False, "error": "还没装语义检索依赖。见页面底部的安装命令。"}, 400)
+            missing = deps.missing_message("语义检索")
+            if missing:
+                self.send_json({"ok": False, "error": missing}, 400)
                 return
             semantic.ensure_async(force=True)
             self.send_json({"ok": True})
@@ -1215,4 +1228,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 启动时意外出错，也要让启动脚本马上弹出原因，不用干等 60 秒
+        log(traceback.format_exc())
+        deps.report_fatal([f"{type(exc).__name__}: {exc}", "详细信息见 " + str(Path(__file__).resolve().parent / "data" / "serve.log")])
+        sys.exit(1)

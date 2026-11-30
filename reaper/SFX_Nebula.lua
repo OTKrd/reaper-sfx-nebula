@@ -68,7 +68,18 @@ if not exists(serve) then
 end
 
 if py == "" or not exists(py) then
-  py = "python"
+  -- 配置里的 Python 不在了（比如迁移到新电脑没改 config.json），试试 PATH 里的
+  local found = reaper.ExecProcess('cmd /c where python.exe', 5000) or ""
+  local first = found:match("^0\n([^\r\n]+)")
+  if first and not first:lower():find("windowsapps", 1, true) and exists(first) then
+    py = first
+  else
+    reaper.MB("没找到 Python，音效星云起不来。\n\n" ..
+      "1. 装 Python 3.9 或更新版本（python.org，安装时勾上 Add python.exe to PATH）；\n" ..
+      "2. 或者把 config.json 里的 \"python\" 改成 python.exe 的完整路径：\n   " .. root .. [[\config.json]] ..
+      (py ~= "" and ("\n\n现在配置的是：\n" .. py) or ""), TITLE, 0)
+    return
+  end
 end
 
 -- 有 pythonw.exe 就用它在后台跑服务，不弹命令行窗口；输出写到项目的 data\serve.log
@@ -235,6 +246,11 @@ local function wait()
   local url = exists(ready) and read_text(ready):match("^%s*(.-)%s*$") or ""
   if url ~= "" then
     os.remove(ready)
+    local err = url:match("^error\t(.*)$")
+    if err then
+      reaper.MB((err:gsub("\\n", "\n")), TITLE, 0)
+      return
+    end
     local id = reaper.ReaWeb_OpenDev(url)
     if id and id > 0 then
       reaper.SetExtState("SFX_Nebula", "window", tostring(id), false)

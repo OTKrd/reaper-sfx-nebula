@@ -2195,9 +2195,19 @@ function fillConfig(cfg) {
   document.getElementById("cfg-hf").value = cfg.hf_endpoint || "";
 }
 
+let depsWarned = false;
+
 function renderDeps(report) {
   const list = document.getElementById("deps");
   if (!list || !report) return;
+  // 缺必需项（REAPER 目录、Media Explorer 数据库）时自动展开设置，并在状态栏提示一次
+  const bad = (report.items || []).filter((item) => !item.ok && item.required);
+  if (bad.length && !depsWarned) {
+    depsWarned = true;
+    const setup = document.querySelector("details.setup");
+    if (setup) setup.open = true;
+    setStatus(`${bad.map((item) => item.name).join("、")}有问题，见侧栏底部「路径、依赖与重建」`);
+  }
   list.replaceChildren();
   for (const item of report.items || []) {
     const li = document.createElement("li");
