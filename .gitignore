@@ -3,3 +3,5 @@ __pycache__/
 data/
 *.log
 models/
+# 本机路径配置，第一次运行时自动生成
+config.json

@@ -15,7 +15,8 @@ DEFAULTS = {
     "reaper_root": r"D:\Reaper",
     # 相对路径按项目目录解析，整个文件夹挪走后不用改
     "sfx_db": r"data\sfx.db",
-    "python": r"C:\Users\you\AppData\Local\Programs\Python\Python39\python.exe",
+    # 留空时用 PATH 里的 python；启动脚本找不到会弹窗提示
+    "python": "",
     "host": "127.0.0.1",
     "port": 8765,
     "semantic_model": "ibm-granite/granite-embedding-311m-multilingual-r2",

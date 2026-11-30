@@ -4,7 +4,7 @@
 
 local TITLE = "音效星云"
 local WAIT_SEC = 60 -- 等服务起来最多等多久
-local DEFAULT_ROOT = [[D:\工程\Scripts\reaper-sfx-nebula]]
+local DEFAULT_ROOT = "" -- 可以填项目目录；留空时脚本在项目的 reaper\ 里就能自己找到，否则第一次运行会让你选 serve.py
 
 local function exists(path)
   local handle = io.open(path, "rb")
