@@ -860,7 +860,7 @@ function updateResultsToggle() {
 function placeResultsBar() {
   const bar = document.getElementById("results-bar");
   const row = document.getElementById("transport-results");
-  const bottom = Boolean(state.searchActive && state.similarLabel);
+  const bottom = Boolean(state.searchActive);
   if (bottom && bar.parentElement !== row) row.append(bar);
   if (!bottom && bar.parentElement === row) document.getElementById("search-meta").after(bar);
   if (row.hidden === bottom) {
@@ -2004,7 +2004,6 @@ function applySearch(item) {
   const input = document.getElementById("q");
   input.value = item.query;
   state.query = item.query;
-  clearTimeout(searchTimer);
   runSearch();
 }
 
@@ -2022,6 +2021,7 @@ async function runSearch() {
   const q = state.query.trim();
   const seq = ++searchSeq;
   if (!q) {
+    setSearching(false);
     state.searchActive = false;
     state.hitIds = new Set();
     state.hitClusters = new Map();
@@ -2035,9 +2035,19 @@ async function runSearch() {
   if (state.minDur != null) params.set("min_sec", String(state.minDur));
   if (state.maxDur != null) params.set("max_sec", String(state.maxDur));
   visibleDbParams(params);
-  const res = await fetch(`/api/search?${params}`);
-  const data = await res.json();
+  setSearching(true);
+  let data;
+  try {
+    const res = await fetch(`/api/search?${params}`);
+    data = await res.json();
+  } catch (err) {
+    if (seq !== searchSeq) return;
+    setSearching(false);
+    document.getElementById("search-meta").textContent = "搜索失败，服务没有响应";
+    return;
+  }
   if (seq !== searchSeq) return;
+  setSearching(false);
   applyHits(data, "");
   if (!data.error && data.total > 0) scheduleSearchLog(q);
 }
@@ -2069,15 +2079,12 @@ function applyHits(data, label) {
       ? `${label} · 最像的 ${fmtNum(view.n)} 个，分 ${view.groups.length} 组`
       : `${label} · ${fmtNum(data.returned)} 个文件，${fmtNum((data.clusters || []).length)} 个星团`;
   }
-  if (label) {
-    state.similarLabel = label;
-    document.getElementById("similar-meta").textContent = shown;
-    document.getElementById("search-meta").textContent = "";
-  } else {
-    document.getElementById("search-meta").textContent = data.semantic_message
-      ? `${shown} · ${data.semantic_message}`
-      : shown;
-  }
+  // 搜索和找相似的结果说明统一放在底部播放条上面那一行，侧栏只留出错提示
+  if (label) state.similarLabel = label;
+  document.getElementById("similar-meta").textContent = !label && data.semantic_message
+    ? `${shown} · ${data.semantic_message}`
+    : shown;
+  document.getElementById("search-meta").textContent = "";
   if (view) {
     enterResults(view);
     updateResultsToggle();
@@ -2087,11 +2094,25 @@ function applyHits(data, label) {
   fitMatchedClusters();
 }
 
-let searchTimer = 0;
-function scheduleSearch() {
+// 搜索中：搜索按钮里转圈，结果回来才收起
+function setSearching(on) {
+  const btn = document.getElementById("search-go");
+  if (btn) btn.classList.toggle("busy", on);
+}
+
+// 只在按回车或点「搜索」时搜索，打字过程中不搜
+function submitSearch() {
   state.query = document.getElementById("q").value;
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(runSearch, 260);
+  runSearch();
+}
+
+// 输入框清空（包括点输入框里的 ×）时退出搜索结果
+function onSearchInput() {
+  const value = document.getElementById("q").value;
+  if (!value.trim() && state.query.trim()) {
+    state.query = "";
+    runSearch();
+  }
 }
 
 // 找相似时声音占多少（0–100）：0 只看名字，100 只看声音，中间按比例加总。记在 localStorage 里
@@ -2323,7 +2344,14 @@ async function boot() {
   }
 }
 
-document.getElementById("q").addEventListener("input", scheduleSearch);
+document.getElementById("q").addEventListener("input", onSearchInput);
+document.getElementById("q").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.isComposing) {
+    ev.preventDefault();
+    submitSearch();
+  }
+});
+document.getElementById("search-go").addEventListener("click", submitSearch);
 document.getElementById("save-search").addEventListener("click", () => {
   const q = state.query.trim();
   if (!q) return;

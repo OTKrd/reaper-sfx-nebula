@@ -122,7 +122,6 @@ h1 {
   color: var(--ink);
 }
 
-.search { position: relative; display: block; }
 .search input {
   width: 100%;
   padding: 10px 38px 10px 12px;
@@ -656,3 +655,34 @@ body.panel-collapsed .transport { left: 14px; }
 
 .audio-build { margin-top: 10px; display: grid; gap: 4px; }
 .audio-build button { justify-self: start; margin-top: 0; }
+
+/* 搜索按钮：搜索中按钮里转圈 */
+.search { display: flex; gap: 6px; align-items: stretch; }
+.search-box { position: relative; flex: 1; min-width: 0; }
+.search-go {
+  position: relative;
+  flex: none;
+  min-width: 58px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(160, 200, 255, 0.12);
+  cursor: pointer;
+}
+.search-go:hover { background: rgba(160, 200, 255, 0.2); }
+.search-go.busy { cursor: progress; }
+.search-go.busy .search-go-text { visibility: hidden; }
+.search-go.busy::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -9px 0 0 -9px;
+  border: 2px solid rgba(160, 200, 255, 0.25);
+  border-top-color: rgba(160, 200, 255, 0.95);
+  border-radius: 50%;
+  animation: search-spin 0.7s linear infinite;
+}
+@keyframes search-spin { to { transform: rotate(360deg); } }

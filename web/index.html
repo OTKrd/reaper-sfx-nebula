@@ -19,10 +19,13 @@
       <p id="summary" class="summary">正在读取星图…</p>
     </header>
 
-    <label class="search">
-      <input id="q" type="search" placeholder="中文或英文，例如 脚步、金属摩擦" autocomplete="off">
-      <button type="button" id="save-search" class="save-search" title="保存这次搜索（连同时长和素材库勾选）" hidden>☆</button>
-    </label>
+    <div class="search">
+      <div class="search-box">
+        <input id="q" type="search" enterkeyhint="search" placeholder="中文或英文，例如 脚步、金属摩擦" autocomplete="off">
+        <button type="button" id="save-search" class="save-search" title="保存这次搜索（连同时长和素材库勾选）" hidden>☆</button>
+      </div>
+      <button type="button" id="search-go" class="search-go" title="搜索（回车）"><span class="search-go-text">搜索</span></button>
+    </div>
     <div id="search-chips" class="search-chips"></div>
     <p id="search-meta" class="meta"></p>
     <div id="results-bar" class="results-bar" hidden>
