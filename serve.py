@@ -698,6 +698,7 @@ def insert_into_reaper(path: str, new_track: bool, fallback_length: float,
             RPR.SelectAllMediaItems(project.id, False)
             RPR.SetMediaItemSelected(item.id, True)
             RPR.SetEditCurPos(pos + length, True, False)
+            RPR.Main_OnCommand(40047, 0)  # 补建峰值文件，否则缩小时只显示白条
             RPR.UpdateArrange()
             track_name = track.name or stem
         finally:

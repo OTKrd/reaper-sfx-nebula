@@ -161,6 +161,9 @@ local function insert_file(path, new_track, fallback_len, sel_start, sel_end)
   reaper.SetMediaItemSelected(item, true)
   reaper.SetEditCurPos(pos + length, true, false)
   reaper.PreventUIRefresh(-1)
+  -- 代码建的 source 不会自己生成峰值文件，缩小时就只显示白条；放大到能直接读文件才看得到波形。
+  -- 和拖进来的素材一样，在后台补建缺的峰值（Peaks: Build any missing peaks）
+  reaper.Main_OnCommand(40047, 0)
   reaper.UpdateArrange()
   reaper.Undo_EndBlock("音效星云插入", -1)
   local _, name = reaper.GetSetMediaTrackInfo_String(track, "P_NAME", "", false)
