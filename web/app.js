@@ -1953,20 +1953,27 @@ function updateSaveButton() {
   btn.title = on ? "取消保存这次搜索" : "保存这次搜索（连同时长和素材库勾选）";
 }
 
+// 搜索历史：收藏的排前面，默认只显示一行，点 ▾ 展开后可以滚动
+let histOpen = false;
+let clearArmed = 0;
+
 function renderSearchChips() {
   const box = document.getElementById("search-chips");
   box.replaceChildren();
   const savedKeys = new Set(searchStore.saved.map((item) => filterKey(item.query, item.filters)));
-  const items = [
-    ...searchStore.saved.map((item) => ({ ...item, saved: true })),
-    ...searchStore.history
-      .filter((item) => !savedKeys.has(filterKey(item.query, item.filters)))
-      .slice(0, 8)
-      .map((item) => ({ ...item, saved: false })),
-  ];
+  const history = searchStore.history
+    .filter((item) => !savedKeys.has(filterKey(item.query, item.filters)))
+    .map((item) => ({ ...item, saved: false }));
+  const items = [...searchStore.saved.map((item) => ({ ...item, saved: true })), ...history];
   for (const item of items) {
     const chip = document.createElement("span");
     chip.className = item.saved ? "qchip saved" : "qchip";
+    const star = document.createElement("button");
+    star.type = "button";
+    star.className = "star";
+    star.textContent = item.saved ? "★" : "☆";
+    star.title = item.saved ? "取消收藏" : "收藏这条搜索，清空历史时会保留";
+    star.addEventListener("click", () => postSearches(item.saved ? "unsave" : "save", item.query, item.filters || {}));
     const go = document.createElement("button");
     go.type = "button";
     go.className = "go";
@@ -1980,16 +1987,57 @@ function renderSearchChips() {
     }
     go.title = item.saved ? "保存的搜索，点击再搜一次" : "最近搜过，点击再搜一次";
     go.addEventListener("click", () => applySearch(item));
-    const x = document.createElement("button");
-    x.type = "button";
-    x.className = "x";
-    x.textContent = "×";
-    x.title = item.saved ? "取消保存" : "从搜索历史删掉";
-    x.addEventListener("click", () => postSearches(item.saved ? "unsave" : "forget", item.query, item.filters || {}));
-    chip.append(go, x);
+    chip.append(star, go);
+    if (!item.saved) {
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "x";
+      x.textContent = "×";
+      x.title = "从搜索历史删掉";
+      x.addEventListener("click", () => postSearches("forget", item.query, item.filters || {}));
+      chip.append(x);
+    }
     box.append(chip);
   }
+  const wrap = document.getElementById("search-hist");
+  wrap.hidden = items.length === 0;
+  document.getElementById("hist-clear").hidden = history.length === 0;
+  disarmClear();
+  layoutSearchHist();
   updateSaveButton();
+}
+
+function layoutSearchHist() {
+  const wrap = document.getElementById("search-hist");
+  const box = document.getElementById("search-chips");
+  const more = document.getElementById("hist-more");
+  wrap.classList.toggle("open", histOpen);
+  // 收起时一行放得下就不显示展开按钮
+  const overflow = box.scrollHeight > box.clientHeight + 2;
+  more.hidden = !histOpen && !overflow;
+  more.textContent = histOpen ? "▴" : "▾";
+  more.title = histOpen ? "收起搜索历史" : "展开搜索历史";
+}
+
+function disarmClear() {
+  clearTimeout(clearArmed);
+  clearArmed = 0;
+  const btn = document.getElementById("hist-clear");
+  btn.classList.remove("armed");
+  btn.textContent = "清空";
+}
+
+// 清空要点两下：第一下变成「确认清空」，3 秒内再点才清
+function clearSearchHistory() {
+  const btn = document.getElementById("hist-clear");
+  if (!clearArmed) {
+    btn.classList.add("armed");
+    btn.textContent = "确认清空";
+    clearArmed = setTimeout(disarmClear, 3000);
+    return;
+  }
+  disarmClear();
+  postSearches("clear", "", {});
 }
 
 function applySearch(item) {
@@ -2352,6 +2400,14 @@ document.getElementById("q").addEventListener("keydown", (ev) => {
   }
 });
 document.getElementById("search-go").addEventListener("click", submitSearch);
+document.getElementById("hist-more").addEventListener("click", () => {
+  histOpen = !histOpen;
+  layoutSearchHist();
+});
+document.getElementById("hist-clear").addEventListener("click", clearSearchHistory);
+window.addEventListener("resize", () => {
+  if (!document.getElementById("search-hist").hidden) layoutSearchHist();
+});
 document.getElementById("save-search").addEventListener("click", () => {
   const q = state.query.trim();
   if (!q) return;

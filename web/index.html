@@ -26,7 +26,13 @@
       </div>
       <button type="button" id="search-go" class="search-go" title="搜索（回车）"><span class="search-go-text">搜索</span></button>
     </div>
-    <div id="search-chips" class="search-chips"></div>
+    <div id="search-hist" class="search-hist" hidden>
+      <div id="search-chips" class="search-chips"></div>
+      <div class="search-hist-tools">
+        <button type="button" id="hist-more" class="hist-more" title="展开搜索历史">▾</button>
+        <button type="button" id="hist-clear" class="hist-clear" title="清空搜索历史，收藏的保留">清空</button>
+      </div>
+    </div>
     <p id="search-meta" class="meta"></p>
     <div id="results-bar" class="results-bar" hidden>
       <button type="button" id="results-toggle" hidden>在星图里看</button>

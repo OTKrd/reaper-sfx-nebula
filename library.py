@@ -143,6 +143,17 @@ def save_search(query: str, filters: dict, on: bool) -> None:
             con.close()
 
 
+def clear_search_history() -> None:
+    """清空搜索历史。收藏的搜索存在 saved_search 里，不受影响。"""
+    with _lock:
+        con = _connect()
+        try:
+            con.execute("DELETE FROM search_history")
+            con.commit()
+        finally:
+            con.close()
+
+
 def delete_search_history(query: str, filters: dict) -> None:
     key, _text = _search_key(query, filters)
     with _lock:

@@ -820,6 +820,10 @@ class Handler(BaseHTTPRequestHandler):
         query = str(body.get("query") or "").strip()[:200]
         filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
         action = body.get("action")
+        if action == "clear":
+            library.clear_search_history()
+            self.send_json(library.searches())
+            return
         if not query:
             self.send_json({"error": "搜索词是空的"}, 400)
             return
